@@ -1,0 +1,19 @@
+[package]
+name = "rdp-mock"
+version = "0.1.0"
+edition = "2021"
+license-file = "../LICENSE"
+publish = false
+
+# 独立 crate（不进 workspace）：ironrdp-server 0.13 批次的 picky rc.25 与主工程
+# russh 的 curve25519-dalek ^5 精确锁互斥，依赖图必须隔离（同 agent 模式）。
+# app 的 --mock-rdp-demo 以子进程方式拉起本二进制。
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+ironrdp-server = { version = "=0.13.0", features = ["helper"] }
+ironrdp-connector = "=0.10.0"
+ironrdp-pdu = "=0.9.0"
+rcgen = "0.13"

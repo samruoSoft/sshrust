@@ -3,7 +3,9 @@ resolver = "2"
 # agent 不随仓库开源（闭源组件，成品经 GitHub Release 二进制分发）；
 # 本地目录保留并可独立构建：cargo build --manifest-path agent/Cargo.toml
 members = ["core", "spike", "app", "ui-kit", "third_party/gpui-terminal"]
-exclude = ["agent"]
+# agent（闭源分发）与 rdp-mock（ironrdp-server 0.13 批次的 picky 精确锁与
+# russh 的 curve25519-dalek ^5 互斥，依赖图必须隔离）各自独立构建。
+exclude = ["agent", "rdp-mock"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
