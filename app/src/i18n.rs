@@ -343,6 +343,7 @@ pub enum Tr {
     /// RDP 表单校验。
     ErrRdpIrohUnsupported,
     ErrRdpPasswordOnly,
+    MenuDisconnect,
     LabelProtocol,
     /// 「编辑…」
     MenuEdit,
@@ -801,6 +802,7 @@ impl Tr {
                 "Remote Desktop does not support P2P yet; use direct IP"
             ),
             Tr::LabelProtocol => m!(loc, "协议", "Protocol"),
+            Tr::MenuDisconnect => m!(loc, "断开连接", "Disconnect"),
             Tr::ErrRdpPasswordOnly => m!(
                 loc,
                 "远程桌面仅支持密码认证",

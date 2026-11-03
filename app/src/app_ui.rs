@@ -93,7 +93,7 @@ pub struct AppUi {
     /// 用户手动滚开的位置拽回激活 tab——状态面板 1s 心跳就会触发）。
     tab_scroll_focus: u64,
     /// 已弹出为独立窗口的宿主（登记窗口句柄/实体/连接参数；关窗时收回）。
-    popped: HashMap<u64, crate::conn_window::ConnWin>,
+    pub(crate) popped: HashMap<u64, crate::conn_window::ConnWin>,
     /// 本窗承载的宿主链接（数据变化重绘 + 宿主事件处理）；宿主进出 tabs
     /// 时增删，Subscription drop 即退订。
     host_links: HashMap<u64, HostLink>,
@@ -244,6 +244,12 @@ impl AnyHost {
             AnyHost::Rdp(h) => h.read(cx).state_text(pal, loc),
         }
     }
+}
+
+/// tab 宿主类型标记（侧栏菜单分派用）。
+pub(crate) enum AnyHostKind {
+    Ssh,
+    Rdp,
 }
 
 /// 连接目标（入口层按协议分派）。
@@ -1619,8 +1625,17 @@ impl AppUi {
     /// 中间区可用宽度：窗口宽 − 侧栏 − 右面板 − 右缘工具栏（收起的面板计 0）。
     /// render/render_center/render_form 三处共用，保证扣减口径一致。
     pub(crate) fn center_w(&self, win_w: f32) -> f32 {
+        self.center_w_impl(win_w, false)
+    }
+
+    /// RDP 激活时右面板不渲染也不占宽（见 render_right 的隐藏分支）。
+    pub(crate) fn center_w_rdp(&self, win_w: f32) -> f32 {
+        self.center_w_impl(win_w, true)
+    }
+
+    fn center_w_impl(&self, win_w: f32, rdp_active: bool) -> f32 {
         let sb = if self.left_open { self.sidebar_w } else { 0.0 };
-        let rp = if self.right_open { self.right_w } else { 0.0 };
+        let rp = if self.right_open && !rdp_active { self.right_w } else { 0.0 };
         (win_w - sb - rp - RIGHT_TOOLBAR_W).max(0.)
     }
 
@@ -2252,8 +2267,36 @@ impl AppUi {
 
     /// 右缘全高工具栏：上半是右面板的工具按钮（页面切换；点击激活中的工具收起面板），
     /// 钉底是右栏开合与设置。全部带多语言 tooltip（系统文字一律走 i18n）。
-    fn render_right_toolbar(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
+    fn render_right_toolbar(&self, win_h: f32, cx: &Context<Self>, rdp_active: bool) -> AnyElement {
         let pal = self.theme();
+        if rdp_active {
+            // RDP：桌面即内容——只保留设置入口。
+            return div()
+                .id("right-toolbar")
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(px(RIGHT_TOOLBAR_W))
+                .h(px(win_h))
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(6.))
+                .gap_1()
+                .bg(pal.surface(pal.panel))
+                .border_l_1()
+                .border_color(rgb(pal.divider()))
+                .child(div().flex_1())
+                .child(self.toolbar_button(
+                    "rt-settings",
+                    |fg: u32| svg_icon(icons::COG, 15., fg).into_any_element(),
+                    false,
+                    crate::i18n::Tr::TipSettings,
+                    cx,
+                    |this, _w, cx| this.open_settings(cx),
+                ))
+                .into_any_element();
+        }
         let dir_active = self.right_open && self.right_page == RightPage::Dir;
         let sys_active = self.right_open && self.right_page == RightPage::SysInfo;
         div()
@@ -2424,7 +2467,8 @@ impl AppUi {
             let sz = window.viewport_size();
             (sz.width.into(), sz.height.into())
         };
-        let center_w = self.center_w(win_w);
+        let rdp_active = matches!(host, AnyHost::Rdp(_));
+        let center_w = if rdp_active { self.center_w_rdp(win_w) } else { self.center_w(win_w) };
         let center_h = (win_h - TITLEBAR_H).max(0.);
         // RDP 宿主：三态渲染（连接日志/桌面视图/失败页）。
         if let AnyHost::Rdp(rdp_host) = host {
@@ -2888,8 +2932,15 @@ impl Render for AppUi {
         let titlebar = self.render_titlebar(tabs_overflow, cx);
         let left = self.left_open.then(|| self.render_sidebar(window, cx));
         let center = self.render_center(window, cx);
-        let right = self.right_open.then(|| self.render_right(win_h, cx));
-        let right_toolbar = self.render_right_toolbar(win_h, cx);
+        // RDP 会话无面板数据面（目录/系统/进程皆为 SSH 专属）：面板与页按钮隐藏，
+        // 工具栏仅保留设置入口。
+        let active_is_rdp = self
+            .active_host(cx)
+            .is_some_and(|h| matches!(h, AnyHost::Rdp(_)));
+        let right = (!active_is_rdp)
+            .then(|| self.right_open.then(|| self.render_right(win_h, cx)))
+            .flatten();
+        let right_toolbar = self.render_right_toolbar(win_h, cx, active_is_rdp);
         let overlay = self.render_menu_overlay(window, cx);
         let confirm = self.render_confirm_modal(cx);
         let overwrite = self.render_overwrite_modal(cx);

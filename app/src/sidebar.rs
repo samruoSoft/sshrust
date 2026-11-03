@@ -98,6 +98,8 @@ enum MenuAction {
     Connect(i64),
     /// 在独立连接窗中连接（不经主窗 tab）。
     ConnectWindow(i64),
+    /// 断开该服务器的在线会话（tab 或连接窗；已连接时替代「连接」入口）。
+    DisconnectServer(i64),
     EditServer(i64),
     Delete(i64),
     OpenDataDir,
@@ -304,7 +306,11 @@ impl crate::app_ui::AppUi {
             MenuAction::RunCommand(id) => self.run_command_node(id, cx),
             MenuAction::Connect(id) => self.connect_node(id, cx),
             MenuAction::ConnectWindow(id) => self.connect_node_in_window(id, cx),
-            MenuAction::PopTab(id) => self.pop_out_tab(id, window, cx),
+            MenuAction::DisconnectServer(id) => self.disconnect_server_node(id, cx),
+            MenuAction::PopTab(id) => match self.host_kind_of_tab(id, cx) {
+                Some(crate::app_ui::AnyHostKind::Rdp) => self.pop_out_rdp(id, window, cx),
+                _ => self.pop_out_tab(id, window, cx),
+            },
             MenuAction::EditServer(id) => self.edit_server(id, cx),
             MenuAction::Delete(id) => self.delete_node(id, window, cx),
             MenuAction::OpenDataDir => open_data_dir(),
@@ -583,6 +589,134 @@ impl crate::app_ui::AppUi {
                 }
             },
         }
+    }
+
+    /// 节点数据 → 连接键（与建宿主时的键同口径：RDP 端口 0 → 3389）。
+    fn node_conn_key(&self, data: &ServerData) -> Option<(crate::db::Protocol, String, u16)> {
+        match data.protocol {
+            crate::db::Protocol::Ssh => {
+                if server_params(&self.db, data).is_some() {
+                    Some((crate::db::Protocol::Ssh, data.host.clone(), data.port))
+                } else {
+                    None
+                }
+            }
+            crate::db::Protocol::Rdp => Some((
+                crate::db::Protocol::Rdp,
+                data.host.clone(),
+                if data.port == 0 { 3389 } else { data.port },
+            )),
+        }
+    }
+
+    /// 连接键是否在线（主窗 tab 或连接窗中的 Live/Connecting 会话）。
+    fn conn_key_online(&self, cx: &gpui::App, key: &(crate::db::Protocol, String, u16)) -> bool {
+        let in_tabs = self.tabs.iter().any(|h| {
+            matches!(
+                h,
+                crate::app_ui::AnyHost::Ssh(h)
+                    if matches!(h.read(cx).kind, TabKind::Live { .. })
+            ) || matches!(
+                h,
+                crate::app_ui::AnyHost::Rdp(h)
+                    if matches!(h.read(cx).kind, crate::rdp_host::RdpKind::Live { .. })
+            ) || matches!(
+                h,
+                crate::app_ui::AnyHost::Ssh(h)
+                    if matches!(h.read(cx).kind, TabKind::Connecting { .. })
+            ) || matches!(
+                h,
+                crate::app_ui::AnyHost::Rdp(h)
+                    if matches!(h.read(cx).kind, crate::rdp_host::RdpKind::Connecting { .. })
+            )
+        }) && self
+            .tabs
+            .iter()
+            .any(|h| self.host_conn_key_of(h, cx) == Some(key.clone()));
+        in_tabs || self.popped.values().any(|pw| &pw.key == key)
+    }
+
+    fn host_conn_key_of(
+        &self,
+        h: &crate::app_ui::AnyHost,
+        cx: &gpui::App,
+    ) -> Option<(crate::db::Protocol, String, u16)> {
+        match h {
+            crate::app_ui::AnyHost::Ssh(h) => {
+                let p = h.read(cx).params();
+                Some((crate::db::Protocol::Ssh, p.host, p.port))
+            }
+            crate::app_ui::AnyHost::Rdp(h) => {
+                let p = h.read(cx).params();
+                if p.host.is_empty() {
+                    None
+                } else {
+                    Some((crate::db::Protocol::Rdp, p.host, p.port))
+                }
+            }
+        }
+    }
+
+    /// tab 宿主类型（PopTab 分派用）。
+    fn host_kind_of_tab(&self, id: u64, cx: &gpui::App) -> Option<crate::app_ui::AnyHostKind> {
+        self.tabs
+            .iter()
+            .find(|h| h.id(cx) == id)
+            .map(|h| match h {
+                crate::app_ui::AnyHost::Ssh(_) => crate::app_ui::AnyHostKind::Ssh,
+                crate::app_ui::AnyHost::Rdp(_) => crate::app_ui::AnyHostKind::Rdp,
+            })
+    }
+
+    /// 右键「断开」：按连接键定位宿主（tab 或连接窗）并断开会话。
+    fn disconnect_server_node(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(node) = self.db.node(id) else { return };
+        let NodeKind::Server(data) = &node.kind else { return };
+        let Some(key) = self.node_conn_key(data) else { return };
+        let reason = crate::i18n::t(cx, crate::i18n::Tr::ReasonManualDisconnect).to_string();
+        // 主窗 tabs。
+        let targets: Vec<crate::app_ui::AnyHost> = self
+            .tabs
+            .iter()
+            .filter(|h| self.host_conn_key_of(h, cx) == Some(key.clone()))
+            .cloned()
+            .collect();
+        for h in targets {
+            match &h {
+                crate::app_ui::AnyHost::Ssh(h) => h.update(cx, |hh, cx| {
+                    if let Some(s) = hh.live_session() {
+                        s.close();
+                    }
+                    hh.mark_closed(&reason, cx);
+                }),
+                crate::app_ui::AnyHost::Rdp(h) => {
+                    h.update(cx, |hh, cx| hh.disconnect(cx));
+                }
+            }
+        }
+        // 连接窗（Closed 事件自动关窗收回）。
+        let wins: Vec<_> = self
+            .popped
+            .iter()
+            .filter(|(_, pw)| pw.key == key)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in wins {
+            if let Some(pw) = self.popped.get(&id).cloned() {
+                match &pw.host {
+                    crate::app_ui::AnyHost::Ssh(h) => h.update(cx, |hh, cx| {
+                        if let Some(s) = hh.live_session() {
+                            s.close();
+                        }
+                        hh.mark_closed(&reason, cx);
+                    }),
+                    crate::app_ui::AnyHost::Rdp(h) => {
+                        h.update(cx, |hh, cx| hh.disconnect(cx));
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// 「在独立窗口中连接」：节点解析与 connect_node 相同，入口改走连接窗。
@@ -999,13 +1133,23 @@ impl crate::app_ui::AppUi {
                 }
             }
             MenuTarget::Node(id) => match self.db.node(*id).map(|n| (&n.kind, n.id)) {
-                Some((NodeKind::Server(_), nid)) => vec![
-                    iitem("play", tr(crate::i18n::Tr::MenuConnect), MenuAction::Connect(nid)),
-                    iitem("external-link", tr(crate::i18n::Tr::MenuConnectWindow), MenuAction::ConnectWindow(nid)),
-                    iitem("pencil", tr(crate::i18n::Tr::MenuEdit), MenuAction::EditServer(nid)),
-                    sep,
-                    idanger("trash-2", tr(crate::i18n::Tr::Delete), MenuAction::Delete(nid)),
-                ],
+                Some((NodeKind::Server(data), nid)) => {
+                    // 已连接（任意协议）：「连接」换成「断开」，「独立窗口连接」隐藏。
+                    let connected = self.node_conn_key(data)
+                        .map(|k| self.conn_key_online(cx, &k))
+                        .unwrap_or(false);
+                    let mut v = Vec::new();
+                    if connected {
+                        v.push(iitem("power", tr(crate::i18n::Tr::MenuDisconnect), MenuAction::DisconnectServer(nid)));
+                    } else {
+                        v.push(iitem("play", tr(crate::i18n::Tr::MenuConnect), MenuAction::Connect(nid)));
+                        v.push(iitem("external-link", tr(crate::i18n::Tr::MenuConnectWindow), MenuAction::ConnectWindow(nid)));
+                    }
+                    v.push(iitem("pencil", tr(crate::i18n::Tr::MenuEdit), MenuAction::EditServer(nid)));
+                    v.push(sep);
+                    v.push(idanger("trash-2", tr(crate::i18n::Tr::Delete), MenuAction::Delete(nid)));
+                    v
+                }
                 // 文件夹菜单按所在树分流：服务器树给「新增服务器」，命令树（通用/专用）给「新增命令」。
                 // 内联重命名已取消，目录改名走「编辑…」表单。
                 Some((NodeKind::Folder, nid)) => {
