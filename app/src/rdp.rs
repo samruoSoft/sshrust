@@ -166,7 +166,17 @@ async fn run_once(
 ) -> Result<(), String> {
     let addr = format!("{}:{}", params.host, params.port);
     let _ = ev_tx.send(RdpEvent::Step(RdpStep::Tcp));
-    let tcp = TcpStream::connect(&addr).await.map_err(|e| format!("TCP: {e}"))?;
+    // 丢包型防火墙（云安全组默认拒绝）会让 connect 挂 ~75s——8s 超时封顶，
+    // 报错带排查方向。
+    let tcp = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| {
+            format!(
+                "TCP 连接超时 {addr}：确认远程桌面已开启、端口号正确、\
+                 服务器防火墙与云安全组已放行该端口"
+            )
+        })?
+        .map_err(|e| format!("TCP: {e}"))?;
     tcp.set_nodelay(true).ok();
     let client_addr = tcp.local_addr().map_err(|e| e.to_string())?;
 
