@@ -277,9 +277,11 @@ impl ConnectionWindow {
     }
 
     /// 中间区可用宽（扣右侧面板与右缘工具栏；与主窗 center_w 同口径）。
-    fn center_w(&self, win_w: f32) -> f32 {
-        let rp = if self.right_open { self.right_w } else { 0. };
-        (win_w - rp - theme::RIGHT_TOOLBAR_W).max(0.)
+    /// RDP：面板与工具栏皆隐藏，零占位。
+    fn center_w(&self, win_w: f32, is_ssh: bool) -> f32 {
+        let rp = if is_ssh && self.right_open { self.right_w } else { 0. };
+        let tb = if is_ssh { theme::RIGHT_TOOLBAR_W } else { 0. };
+        (win_w - rp - tb).max(0.)
     }
 
     // ---------- 渲染 ----------
@@ -495,7 +497,7 @@ impl ConnectionWindow {
             let sz = window.viewport_size();
             (sz.width.into(), sz.height.into())
         };
-        let center_w = self.center_w(w);
+        let center_w = self.center_w(w, matches!(host, crate::app_ui::AnyHost::Ssh(_)));
         let center_h = (h - 30. - 26.).max(0.);
         // RDP 宿主：桌面视图 + 底部状态条（分辨率/断开）。
         if let crate::app_ui::AnyHost::Rdp(rh) = host {
@@ -1208,18 +1210,21 @@ impl Render for ConnectionWindow {
                 .bg(theme::current(cx).surface(theme::current(cx).bg))
                 .into_any_element();
         };
-        // RDP 宿主：工具栏/中间区分派（右面板隐藏——桌面即内容）。
+        // RDP 宿主：右面板与右缘工具栏整体隐藏（零占位，桌面即内容）。
         let is_ssh = matches!(host, crate::app_ui::AnyHost::Ssh(_));
         let toolbar = self.render_toolbar(&host, w, cx);
         let center = self.render_center(&host, window, cx);
-        // RDP 无右面板（桌面即内容）；SSH 宿主保持三页。
-        let right = self.right_open.then(|| match &host {
-            crate::app_ui::AnyHost::Ssh(ssh_host) => {
-                self.render_right(Some(ssh_host), h, cx)
-            }
-            crate::app_ui::AnyHost::Rdp(_) => div().into_any_element(),
-        });
-        let right_toolbar = self.render_right_toolbar(h, cx);
+        let right = if is_ssh {
+            self.right_open.then(|| match &host {
+                crate::app_ui::AnyHost::Ssh(ssh_host) => {
+                    self.render_right(Some(ssh_host), h, cx)
+                }
+                crate::app_ui::AnyHost::Rdp(_) => div().into_any_element(),
+            })
+        } else {
+            None
+        };
+        let right_toolbar = is_ssh.then(|| self.render_right_toolbar(h, cx));
         let overlay = self.render_menu_overlay(window, cx);
         let overwrite = self.render_overwrite_modal(cx);
         let notice = self.render_notice(w, cx);
@@ -1227,7 +1232,7 @@ impl Render for ConnectionWindow {
         base.child(toolbar)
             .child(center)
             .children(right)
-            .child(right_toolbar)
+            .children(right_toolbar)
             .children(overlay)
             .children(overwrite)
             .children(notice)

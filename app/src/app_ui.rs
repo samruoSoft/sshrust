@@ -1636,7 +1636,8 @@ impl AppUi {
     fn center_w_impl(&self, win_w: f32, rdp_active: bool) -> f32 {
         let sb = if self.left_open { self.sidebar_w } else { 0.0 };
         let rp = if self.right_open && !rdp_active { self.right_w } else { 0.0 };
-        (win_w - sb - rp - RIGHT_TOOLBAR_W).max(0.)
+        let tb = if rdp_active { 0.0 } else { RIGHT_TOOLBAR_W };
+        (win_w - sb - rp - tb).max(0.)
     }
 
     // ---------- 渲染 ----------
@@ -2940,7 +2941,8 @@ impl Render for AppUi {
         let right = (!active_is_rdp)
             .then(|| self.right_open.then(|| self.render_right(win_h, cx)))
             .flatten();
-        let right_toolbar = self.render_right_toolbar(win_h, cx, active_is_rdp);
+        // RDP：右侧零占位（工具栏也不渲染；设置经 ⌘, / 菜单栏进入）。
+        let right_toolbar = (!active_is_rdp).then(|| self.render_right_toolbar(win_h, cx, false));
         let overlay = self.render_menu_overlay(window, cx);
         let confirm = self.render_confirm_modal(cx);
         let overwrite = self.render_overwrite_modal(cx);
@@ -2990,8 +2992,8 @@ impl Render for AppUi {
             )
             // 右侧状态面板：root 层绝对定位，钉右缘工具栏左侧（main_w 已扣除其宽度）
             .children(right)
-            // 右缘全高工具栏：常驻（面板收起时也提供开合入口）
-            .child(right_toolbar)
+            // 右缘全高工具栏：常驻（面板收起时也提供开合入口）；RDP 会话隐藏。
+            .children(right_toolbar)
             .children(overlay)
             .children(confirm)
             .children(overwrite)
