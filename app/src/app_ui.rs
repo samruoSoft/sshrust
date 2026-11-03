@@ -2926,18 +2926,19 @@ impl Render for AppUi {
             let sz = window.viewport_size();
             (sz.width.into(), sz.height.into())
         };
-        let main_w = self.center_w(win_w);
+        // RDP 会话右侧零占位：main-column（标题栏+内容容器）与 tab 条布局
+        // 同步用宽口径，否则容器把桌面裁回窄宽。
+        let active_is_rdp = self
+            .active_host(cx)
+            .is_some_and(|h| matches!(h, AnyHost::Rdp(_)));
+        let main_w = if active_is_rdp { self.center_w_rdp(win_w) } else { self.center_w(win_w) };
         // tab 条溢出布局（测宽/钳制/激活 tab 滚入视野）需 &mut + Window，渲染前算好。
         let tabs_overflow = self.layout_tabs(window, main_w, cx);
 
         let titlebar = self.render_titlebar(tabs_overflow, cx);
         let left = self.left_open.then(|| self.render_sidebar(window, cx));
         let center = self.render_center(window, cx);
-        // RDP 会话无面板数据面（目录/系统/进程皆为 SSH 专属）：面板与页按钮隐藏，
-        // 工具栏仅保留设置入口。
-        let active_is_rdp = self
-            .active_host(cx)
-            .is_some_and(|h| matches!(h, AnyHost::Rdp(_)));
+        // RDP 会话无面板数据面（目录/系统/进程皆为 SSH 专属）：右侧整体隐藏。
         let right = (!active_is_rdp)
             .then(|| self.right_open.then(|| self.render_right(win_h, cx)))
             .flatten();
