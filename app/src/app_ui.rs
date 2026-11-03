@@ -80,7 +80,7 @@ pub(crate) enum RightPage {
 pub struct AppUi {
     /// 连接宿主（每 tab 一个 Entity；弹出成独立窗口时移出本表——同一时刻
     /// 一个宿主只被一个窗口渲染，见 host.rs 模块注释）。
-    pub(crate) tabs: Vec<Entity<SessionHost>>,
+    pub(crate) tabs: Vec<AnyHost>,
     pub(crate) active_id: u64,
     next_tab_id: u64,
     /// tab 最近使用序（最新在前）：关闭激活 tab 时回跳到最近使用的剩余 tab。
@@ -197,6 +197,67 @@ pub(crate) struct HostLink {
     observe: Subscription,
     #[allow(dead_code)]
     events: Subscription,
+}
+
+/// 任意协议的连接宿主（壳 × 宿主架构的统一 tab 载体）。
+#[derive(Clone)]
+pub(crate) enum AnyHost {
+    Ssh(Entity<SessionHost>),
+    Rdp(Entity<crate::rdp_host::RdpHost>),
+}
+
+impl AnyHost {
+    pub fn id(&self, cx: &App) -> u64 {
+        match self {
+            AnyHost::Ssh(h) => h.read(cx).id,
+            AnyHost::Rdp(h) => h.read(cx).id,
+        }
+    }
+    pub fn title(&self, cx: &App) -> String {
+        match self {
+            AnyHost::Ssh(h) => h.read(cx).title.clone(),
+            AnyHost::Rdp(h) => h.read(cx).title.clone(),
+        }
+    }
+    pub fn icon(&self, cx: &App) -> Option<String> {
+        match self {
+            AnyHost::Ssh(h) => h.read(cx).icon.clone(),
+            AnyHost::Rdp(h) => h.read(cx).icon.clone(),
+        }
+    }
+    pub fn state_dot(&self, pal: &theme::PalFx, cx: &App) -> u32 {
+        match self {
+            AnyHost::Ssh(h) => h.read(cx).state_dot(pal),
+            AnyHost::Rdp(h) => h.read(cx).state_dot(pal),
+        }
+    }
+    pub fn is_live(&self, cx: &App) -> bool {
+        match self {
+            AnyHost::Ssh(h) => matches!(h.read(cx).kind, TabKind::Live { .. }),
+            AnyHost::Rdp(h) => matches!(h.read(cx).kind, crate::rdp_host::RdpKind::Live { .. }),
+        }
+    }
+    /// 会话状态页/状态栏文本。
+    pub fn state_text(&self, pal: &theme::PalFx, loc: crate::i18n::Locale, cx: &App) -> (u32, &'static str) {
+        match self {
+            AnyHost::Ssh(h) => h.read(cx).state_text(pal, loc),
+            AnyHost::Rdp(h) => h.read(cx).state_text(pal, loc),
+        }
+    }
+}
+
+/// 连接目标（入口层按协议分派）。
+pub(crate) enum ConnectTarget {
+    Ssh(ConnectParams),
+    Rdp(crate::rdp::RdpParams),
+}
+
+/// 去重键。
+pub(crate) fn conn_key_ssh(p: &ConnectParams) -> (crate::db::Protocol, String, u16) {
+    (crate::db::Protocol::Ssh, p.host.clone(), p.port)
+}
+pub(crate) fn conn_key_rdp(p: &crate::rdp::RdpParams) -> (crate::db::Protocol, String, u16) {
+    (crate::db::Protocol::Rdp, p.host.clone(), p.port)
 }
 
 impl AppUi {
@@ -368,7 +429,9 @@ impl AppUi {
             this.refresh_term_theme(cx);
             this.refresh_tree(cx);
             for h in this.tabs.clone() {
-                h.update(cx, |h, cx| h.refresh_dir_tree(cx));
+                if let AnyHost::Ssh(h) = h {
+                    h.update(cx, |h, cx| h.refresh_dir_tree(cx));
+                }
             }
             cx.notify();
         })
@@ -393,29 +456,64 @@ impl AppUi {
 
     // ---------- 宿主查询/链接（壳 ↔ 宿主桥） ----------
 
-    /// 当前激活宿主（克隆句柄；无 tab = None）。
-    pub(crate) fn active_host(&self, cx: &App) -> Option<Entity<SessionHost>> {
-        self.tabs.iter().find(|h| h.read(cx).id == self.active_id).cloned()
+    /// 当前激活宿主（克隆；无 tab = None）。
+    pub(crate) fn active_host(&self, cx: &App) -> Option<AnyHost> {
+        self.tabs.iter().find(|h| h.id(cx) == self.active_id).cloned()
     }
 
-    /// 按 id 找宿主（tabs → 弹出窗登记，覆盖确认回执等跨位置查找）。
+    /// 按 id 找 SSH 宿主（覆盖确认回执等 SSH 数据面定位）。
     pub(crate) fn host_by_id(&self, cx: &App, id: u64) -> Option<Entity<SessionHost>> {
-        if let Some(h) = self.tabs.iter().find(|h| h.read(cx).id == id) {
+        if let Some(AnyHost::Ssh(h)) = self.tabs.iter().find(|h| h.id(cx) == id) {
             return Some(h.clone());
         }
-        self.popped.get(&id).map(|pw| pw.host.clone())
+        match self.popped.get(&id).map(|pw| &pw.host) {
+            Some(AnyHost::Ssh(h)) => Some(h.clone()),
+            _ => None,
+        }
     }
 
     /// 宿主进入本窗 tabs 时挂链接（数据变化重绘 + 宿主事件）；重复调用幂等。
-    fn link_host(&mut self, host: &Entity<SessionHost>, cx: &mut Context<Self>) {
-        let id = host.read(cx).id;
+    fn link_host(&mut self, host: &AnyHost, cx: &mut Context<Self>) {
+        let id = host.id(cx);
         if self.host_links.contains_key(&id) {
             return;
         }
-        let observe = cx.observe(host, |_, _, cx| cx.notify());
-        let events =
-            cx.subscribe(host, |this, host, ev: &HostEvent, cx| this.on_host_event(host, ev, cx));
+        let (observe, events) = match host {
+            AnyHost::Ssh(h) => {
+                let o = cx.observe(h, |_, _, cx| cx.notify());
+                let e = cx.subscribe(h, |this, h, ev: &HostEvent, cx| {
+                    this.on_host_event(h.clone(), ev, cx)
+                });
+                (o, e)
+            }
+            AnyHost::Rdp(h) => {
+                let o = cx.observe(h, |_, _, cx| cx.notify());
+                let e = cx.subscribe(h, |this, h, ev: &crate::rdp_host::RdpHostEvent, cx| {
+                    this.on_rdp_host_event(h.clone(), ev, cx)
+                });
+                (o, e)
+            }
+        };
         self.host_links.insert(id, HostLink { observe, events });
+    }
+
+    /// RDP 宿主事件（对齐 SSH Closed 收尾语义）。
+    fn on_rdp_host_event(
+        &mut self,
+        host: Entity<crate::rdp_host::RdpHost>,
+        ev: &crate::rdp_host::RdpHostEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            crate::rdp_host::RdpHostEvent::Closed { reason } => {
+                self.refresh_tree(cx);
+                let id = host.read(cx).id;
+                if let Some(pw) = self.popped.get(&id).cloned() {
+                    let _ = pw.entity.update(cx, |s, _| s.closed = Some(reason.clone()));
+                    let _ = pw.window.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+        }
     }
 
     /// 宿主离开本窗 tabs（弹出/关闭）时摘链接。
@@ -429,7 +527,7 @@ impl AppUi {
     /// Closed 无论宿主在哪都要处理。
     fn on_host_event(&mut self, host: Entity<SessionHost>, ev: &HostEvent, cx: &mut Context<Self>) {
         let host_id = host.read(cx).id;
-        let in_tabs = self.tabs.iter().any(|h| h.read(cx).id == host_id);
+        let in_tabs = self.tabs.iter().any(|h| h.id(cx) == host_id);
         match ev {
             HostEvent::DirMenu { id, position } if in_tabs => {
                 // 树节点 → 远端路径：文件=下载入口，目录/空白=上传到该目录。
@@ -478,10 +576,10 @@ impl AppUi {
         }
     }
 
-    /// 把当前面板状态推给激活宿主（切 tab / 面板开合 / 换页时调用）。
+    /// 把当前面板状态推给激活宿主（切 tab / 面板开合 / 换页时调用；RDP 无数据面）。
     fn sync_interest(&mut self, cx: &mut Context<Self>) {
         let i = self.interest_now();
-        if let Some(h) = self.active_host(cx) {
+        if let Some(AnyHost::Ssh(h)) = self.active_host(cx) {
             h.update(cx, |h, cx| h.set_interest(i, cx));
         }
     }
@@ -490,6 +588,7 @@ impl AppUi {
     /// 表单直连/mock 等未落库的主机返回 None（专用组不显示）。
     pub(crate) fn active_server_node(&self, cx: &App) -> Option<(i64, String)> {
         let host = self.active_host(cx)?;
+        let AnyHost::Ssh(host) = host else { return None };
         let h = host.read(cx);
         let TabKind::Live { session, .. } = &h.kind else { return None };
         let node = self.db.server_by_addr(&session.params.host, session.params.port)?;
@@ -620,6 +719,7 @@ impl AppUi {
             iroh_relay: String::new(),
             iroh_token: String::new(),
             spec: String::new(),
+            protocol: out.protocol,
         };
         let node_id = match out.editing {
             Some(id) => {
@@ -885,16 +985,20 @@ impl AppUi {
         }
         use std::io::Write as _;
         // 目标终端三级回退：激活 Live → 主窗口首个 Live → 弹出窗口首个 Live。
-        let live = |h: &Entity<SessionHost>, cx: &App| {
-            matches!(h.read(cx).kind, TabKind::Live { .. }).then(|| h.clone())
+        // RDP 宿主无 PTY，跳过。
+        let live_ssh = |h: &AnyHost, cx: &App| match h {
+            AnyHost::Ssh(h) => {
+                matches!(h.read(cx).kind, TabKind::Live { .. }).then(|| h.clone())
+            }
+            AnyHost::Rdp(_) => None,
         };
         let mut target = self
             .tabs
             .iter()
-            .find(|h| h.read(cx).id == self.active_id)
-            .and_then(|h| live(h, cx));
+            .find(|h| h.id(cx) == self.active_id)
+            .and_then(|h| live_ssh(h, cx));
         if target.is_none() {
-            target = self.tabs.iter().find_map(|h| live(h, cx));
+            target = self.tabs.iter().find_map(|h| live_ssh(h, cx));
         }
         if let Some(host) = target {
             let session = match &host.read(cx).kind {
@@ -909,12 +1013,14 @@ impl AppUi {
             cx.notify();
             return;
         }
-        // 弹出独立窗口的终端：取第一个仍在线的，前置其窗口后写入。
+        // 弹出独立窗口的终端：取第一个仍在线的 SSH，前置其窗口后写入。
         for pw in self.popped.values() {
-            if let TabKind::Live { session, .. } = &pw.host.read(cx).kind {
-                let _ = session.writer().write_all(format!("{cmd}\n").as_bytes());
-                let _ = pw.window.update(cx, |_, window, _| window.activate_window());
-                return;
+            if let AnyHost::Ssh(h) = &pw.host {
+                if let TabKind::Live { session, .. } = &h.read(cx).kind {
+                    let _ = session.writer().write_all(format!("{cmd}\n").as_bytes());
+                    let _ = pw.window.update(cx, |_, window, _| window.activate_window());
+                    return;
+                }
             }
         }
         let msg = crate::i18n::t(cx, crate::i18n::Tr::NoticeNoConsole).to_string();
@@ -930,7 +1036,7 @@ impl AppUi {
     ) {
         // 去重：该主机已有连接中/已连接的会话（主窗 tab 或连接窗）则直接跳转，
         // 避免重复开会话。
-        if self.activate_existing(&params, cx) {
+        if self.activate_existing(&conn_key_ssh(&params), cx) {
             return;
         }
         let tab_id = self.next_tab_id;
@@ -946,35 +1052,86 @@ impl AppUi {
                 cx,
             )
         });
-        self.tabs.push(host.clone());
-        self.link_host(&host, cx);
+        let any = AnyHost::Ssh(host.clone());
+        self.tabs.push(any.clone());
+        self.link_host(&any, cx);
         self.activate_tab(tab_id, cx);
         self.refresh_tree(cx);
         host.update(cx, |h, cx| h.connect(cx));
     }
 
-    /// 同主机去重：已有连接中/已连接的会话则跳转（主窗 tab 激活 / 连接窗前置），
-    /// 返回 true = 已处理，调用方不再新建。
-    pub(crate) fn activate_existing(&mut self, params: &ConnectParams, cx: &mut Context<Self>) -> bool {
-        let same = |p: &ConnectParams| p.host == params.host && p.port == params.port;
+    /// RDP 入口（表单「连接」/服务器树）：建 RdpHost 宿主进主窗 tab。
+    pub(crate) fn open_connecting_rdp(
+        &mut self,
+        title: String,
+        params: crate::rdp::RdpParams,
+        icon: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.activate_existing(&conn_key_rdp(&params), cx) {
+            return;
+        }
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let host = cx.new(|cx| crate::rdp_host::RdpHost::new(tab_id, title, icon, params, cx));
+        let any = AnyHost::Rdp(host);
+        self.tabs.push(any.clone());
+        self.link_host(&any, cx);
+        self.activate_tab(tab_id, cx);
+        self.refresh_tree(cx);
+        cx.notify();
+    }
+
+    /// 同目标去重：已有连接中/已连接的会话则跳转（主窗 tab 激活 / 连接窗前置），
+    /// 返回 true = 已处理，调用方不再新建。键 = (协议, host, port)。
+    pub(crate) fn activate_existing(
+        &mut self,
+        key: &(crate::db::Protocol, String, u16),
+        cx: &mut Context<Self>,
+    ) -> bool {
         // 主窗 tabs：激活对应 tab。
         if let Some(existing) = self.tabs.iter().find(|h| {
-            let hh = h.read(cx);
-            same(&hh.params())
-                && matches!(hh.kind, TabKind::Live { .. } | TabKind::Connecting { .. })
+            let live_or_connecting = match h {
+                AnyHost::Ssh(h) => matches!(
+                    h.read(cx).kind,
+                    TabKind::Live { .. } | TabKind::Connecting { .. }
+                ),
+                AnyHost::Rdp(h) => matches!(
+                    h.read(cx).kind,
+                    crate::rdp_host::RdpKind::Live { .. }
+                        | crate::rdp_host::RdpKind::Connecting { .. }
+                ),
+            };
+            live_or_connecting && self.host_conn_key(h, cx) == Some(key.clone())
         }) {
-            self.activate_tab(existing.read(cx).id, cx);
+            self.activate_tab(existing.id(cx), cx);
             self.refresh_tree(cx);
             return true;
         }
         // 连接窗：前置对应窗口。
         for pw in self.popped.values() {
-            if same(&pw.params) {
+            if &pw.key == key {
                 let _ = pw.window.update(cx, |_, window, _| window.activate_window());
                 return true;
             }
         }
         false
+    }
+
+    /// 宿主连接键（Live 态的 SSH 参数不可得——由 tab 建立时的键快照兜底，
+    /// 见 AnyHostTab 登记处；此处返回 None 的宿主不参与去重匹配）。
+    fn host_conn_key(&self, h: &AnyHost, cx: &App) -> Option<(crate::db::Protocol, String, u16)> {
+        match h {
+            AnyHost::Ssh(h) => {
+                let hh = h.read(cx);
+                let p = hh.params();
+                Some((crate::db::Protocol::Ssh, p.host, p.port))
+            }
+            AnyHost::Rdp(h) => {
+                let p = h.read(cx).params();
+                Some((crate::db::Protocol::Rdp, p.host, p.port))
+            }
+        }
     }
 
     /// 「在独立窗口中连接」：建宿主后直接开连接窗（不经主窗 tab；
@@ -986,7 +1143,7 @@ impl AppUi {
         icon: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.activate_existing(&params, cx) {
+        if self.activate_existing(&conn_key_ssh(&params), cx) {
             return;
         }
         let tab_id = self.next_tab_id;
@@ -1003,18 +1160,19 @@ impl AppUi {
             )
         });
         // 事件链接照挂（Closed 收尾由主窗统一照看，见 on_host_event）。
-        self.link_host(&host, cx);
-        self.open_conn_window(host.clone(), cx);
+        let any = AnyHost::Ssh(host.clone());
+        self.link_host(&any, cx);
+        self.open_conn_window(any, cx);
         host.update(cx, |h, cx| h.connect(cx));
         self.refresh_tree(cx);
         cx.notify();
     }
 
     /// 打开承载宿主的连接窗并登记（弹出/直连共用；移动语义：宿主不在主窗 tabs）。
-    fn open_conn_window(&mut self, host: Entity<SessionHost>, cx: &mut Context<Self>) {
-        let id = host.read(cx).id;
-        let params = host.read(cx).params();
-        let title: SharedString = host.read(cx).title.clone().into();
+    fn open_conn_window(&mut self, host: AnyHost, cx: &mut Context<Self>) {
+        let id = host.id(cx);
+        let key = self.host_conn_key(&host, cx).expect("宿主必带连接键");
+        let title: SharedString = host.title(cx).into();
         // 位置记忆：上次连接窗的位置/尺寸（并入主窗时落盘）；无记忆居中默认。
         let bounds = crate::conn_window::remembered_bounds()
             .unwrap_or_else(|| Bounds::centered(None, gpui::size(px(1000.), px(640.)), cx));
@@ -1049,8 +1207,10 @@ impl AppUi {
             .expect("open connection window");
         // 开窗建立的模糊视图需要按当前主题系列 tint（幂等，全局枚举）。
         ui_kit::platform::set_blur_tint(!theme::is_light(cx));
-        self.popped
-            .insert(id, crate::conn_window::ConnWin { window: handle, entity, host, params });
+        self.popped.insert(
+            id,
+            crate::conn_window::ConnWin { window: handle, entity, host, key },
+        );
         cx.notify();
     }
 
@@ -1083,13 +1243,17 @@ impl AppUi {
         // 移动，不推进去的话切主题/透明度时它们保持旧外观）。
         let mut terms: Vec<Entity<TerminalView>> = Vec::new();
         for host in &self.tabs {
-            if let TabKind::Live { term, .. } = &host.read(cx).kind {
-                terms.push(term.clone());
+            if let AnyHost::Ssh(h) = host {
+                if let TabKind::Live { term, .. } = &h.read(cx).kind {
+                    terms.push(term.clone());
+                }
             }
         }
         for pw in self.popped.values() {
-            if let TabKind::Live { term, .. } = &pw.host.read(cx).kind {
-                terms.push(term.clone());
+            if let AnyHost::Ssh(h) = &pw.host {
+                if let TabKind::Live { term, .. } = &h.read(cx).kind {
+                    terms.push(term.clone());
+                }
             }
         }
         for term in terms {
@@ -1183,22 +1347,51 @@ impl AppUi {
 
     /// 把 Live 宿主弹出为独立连接窗（移动语义：主窗口 tab 移除，关窗时送回）。
     pub(crate) fn pop_out_tab(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(idx) = self.tabs.iter().position(|h| h.read(cx).id == id) else { return };
-        if !matches!(self.tabs[idx].read(cx).kind, TabKind::Live { .. }) {
+        let Some(idx) = self.tabs.iter().position(|h| h.id(cx) == id) else { return };
+        // 仅 SSH 宿主可弹出（RDP 见 pop_out_rdp）。
+        let AnyHost::Ssh(ssh_host) = self.tabs[idx].clone() else { return };
+        if !matches!(ssh_host.read(cx).kind, TabKind::Live { .. }) {
             return;
         }
-        let host = self.tabs.remove(idx);
+        let host = AnyHost::Ssh(ssh_host.clone());
+        self.tabs.remove(idx);
         // 离开本窗：清 interest（面板数据面探针停发，零流量）。事件链接保留
         //（断开收尾仍需主窗照看：Closed → 关连接窗 → on_window_closed 收回）。
-        host.update(cx, |h, cx| h.set_interest(Interest::default(), cx));
+        ssh_host.update(cx, |h, cx| h.set_interest(Interest::default(), cx));
         if self.active_id == id {
             // 弹出的是激活 tab：回最近使用的剩余 tab（无记录回第一个）。
             let next = self
                 .tab_mru
                 .iter()
-                .find(|&&x| x != id && self.tabs.iter().any(|h| h.read(cx).id == x))
+                .find(|&&x| x != id && self.tabs.iter().any(|h| h.id(cx) == x))
                 .copied()
-                .or_else(|| self.tabs.first().map(|h| h.read(cx).id));
+                .or_else(|| self.tabs.first().map(|h| h.id(cx)));
+            if let Some(n) = next {
+                self.activate_tab(n, cx);
+            } else {
+                self.active_id = 0;
+            }
+        }
+        self.tab_mru.retain(|&x| x != id);
+        self.open_conn_window(host, cx);
+        self.refresh_tree(cx);
+    }
+
+    /// 把 RDP 宿主弹到独立连接窗（Live 态；画面即内容，右面板隐藏）。
+    pub(crate) fn pop_out_rdp(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|h| h.id(cx) == id) else { return };
+        let AnyHost::Rdp(rdp_host) = self.tabs[idx].clone() else { return };
+        if !matches!(rdp_host.read(cx).kind, crate::rdp_host::RdpKind::Live { .. }) {
+            return;
+        }
+        let host = self.tabs.remove(idx);
+        if self.active_id == id {
+            let next = self
+                .tab_mru
+                .iter()
+                .find(|&&x| x != id && self.tabs.iter().any(|h| h.id(cx) == x))
+                .copied()
+                .or_else(|| self.tabs.first().map(|h| h.id(cx)));
             if let Some(n) = next {
                 self.activate_tab(n, cx);
             } else {
@@ -1214,17 +1407,17 @@ impl AppUi {
     /// `closed` = 会话已断开的转 Failed 材料（原因文案）。
     pub(crate) fn reaccept_host(
         &mut self,
-        host: Entity<SessionHost>,
+        host: AnyHost,
         closed: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let id = host.read(cx).id;
-        if let Some(reason) = closed {
-            host.update(cx, |h, cx| {
+        let id = host.id(cx);
+        if let (Some(reason), AnyHost::Ssh(h)) = (&closed, &host) {
+            h.update(cx, |h, cx| {
                 // 仅 Live 才需要转 Failed（断开事件可能已自行转好）。
                 if matches!(h.kind, TabKind::Live { .. }) {
                     let params = h.params();
-                    h.kind = TabKind::Failed { params, error: reason };
+                    h.kind = TabKind::Failed { params, error: reason.clone() };
                 }
                 cx.notify();
             });
@@ -1234,7 +1427,11 @@ impl AppUi {
         self.link_host(&host, cx);
         self.active_id = id;
         self.refresh_tree(cx);
-        self.sync_interest(cx);
+        // SSH 宿主：面板 interest 同步；RDP 无数据面。
+        if let AnyHost::Ssh(h) = &host {
+            let _ = h;
+            self.sync_interest(cx);
+        }
         cx.notify();
     }
 
@@ -1263,11 +1460,14 @@ impl AppUi {
     }
 
     fn close_tab_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(pos) = self.tabs.iter().position(|h| h.read(cx).id == id) {
+        if let Some(pos) = self.tabs.iter().position(|h| h.id(cx) == id) {
             // 关会话 + 撤销在途传输；宿主移出 tabs 后随最后句柄释放，
             // 其探针/轮询任务（弱引用）随之自停。
             let host = self.tabs.remove(pos);
-            host.update(cx, |h, _| h.shutdown());
+            match &host {
+                AnyHost::Ssh(h) => h.update(cx, |h, _| h.shutdown()),
+                AnyHost::Rdp(h) => h.update(cx, |h, _| h.shutdown()),
+            }
             self.unlink_host(id);
             if self.tabs.is_empty() {
                 // 允许空：中间显示空态提示
@@ -1277,9 +1477,9 @@ impl AppUi {
                 let next = self
                     .tab_mru
                     .iter()
-                    .find(|&&x| x != id && self.tabs.iter().any(|h| h.read(cx).id == x))
+                    .find(|&&x| x != id && self.tabs.iter().any(|h| h.id(cx) == x))
                     .copied()
-                    .unwrap_or_else(|| self.tabs[pos.min(self.tabs.len() - 1)].read(cx).id);
+                    .unwrap_or_else(|| self.tabs[pos.min(self.tabs.len() - 1)].id(cx));
                 self.activate_tab(next, cx);
             }
             self.tab_mru.retain(|&x| x != id);
@@ -1301,10 +1501,10 @@ impl AppUi {
         let pos = self
             .tabs
             .iter()
-            .position(|h| h.read(cx).id == self.active_id)
+            .position(|h| h.id(cx) == self.active_id)
             .unwrap_or(0);
         let next = (pos as i32 + dir).rem_euclid(self.tabs.len() as i32) as usize;
-        self.activate_tab(self.tabs[next].read(cx).id, cx);
+        self.activate_tab(self.tabs[next].id(cx), cx);
         self.refresh_tree(cx);
         cx.notify();
     }
@@ -1517,9 +1717,10 @@ impl AppUi {
         let widths: Vec<f32> = self
             .tabs
             .iter()
-            .map(|h| {
-                let h = h.read(cx);
-                let title: String = h.title.chars().take(14).collect();
+            .map(|hh| {
+                let title_s = hh.title(cx);
+                let has_icon = hh.icon(cx).is_some();
+                let title: String = title_s.chars().take(14).collect();
                 let run = gpui::TextRun {
                     len: title.len(),
                     font: font.clone(),
@@ -1534,7 +1735,7 @@ impl AppUi {
                         .shape_line(title.into(), px(12.5), &[run], None)
                         .width,
                 );
-                let lead = if h.icon.is_some() { 13. } else { 7. };
+                let lead = if has_icon { 13. } else { 7. };
                 // 测宽略偏松无害（滚动范围稍宽）；偏紧会让绝对定位 strip 估宽
                 // 不足、末位 tab 露不全，故向上取整再加边框余量。
                 (24. + 8. + lead + text_w.ceil() + 16. + 2.).min(190.)
@@ -1558,7 +1759,7 @@ impl AppUi {
                 self.tab_scroll_focus = self.active_id;
                 let mut x = 0.;
                 for (h, w) in self.tabs.iter().zip(&widths) {
-                    if h.read(cx).id == self.active_id {
+                    if h.id(cx) == self.active_id {
                         if x < self.tab_scroll_x {
                             self.tab_scroll_x = x;
                         }
@@ -1575,14 +1776,13 @@ impl AppUi {
         overflow
     }
 
-    fn tab_button(&self, host: &Entity<SessionHost>, cx: &Context<Self>) -> AnyElement {
+    fn tab_button(&self, host: &AnyHost, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let h = host.read(cx);
-        let id = h.id;
+        let id = host.id(cx);
         let active = id == self.active_id;
-        let dot = h.state_dot(&pal);
-        let title: String = h.title.chars().take(14).collect();
-        let has_icon = h.icon.is_some();
+        let dot = host.state_dot(&pal, cx);
+        let title: String = host.title(cx).chars().take(14).collect();
+        let icon_name = host.icon(cx);
         let mut btn = div()
             .id(("tab", id as usize))
             .flex()
@@ -1627,9 +1827,9 @@ impl AppUi {
             btn = btn.text_color(rgb(pal.muted)).hover(|s| s.bg(pal.surface(pal.card)).rounded_tl(px(8.)).rounded_tr(px(8.)));
         }
         // 前缀图标与侧栏节点一致；状态以图标着色表达（无图标回退圆点）
-        let leading = if has_icon {
+        let leading = if let Some(icon_name) = icon_name.as_deref() {
             gpui::svg()
-                .path(icons::asset_path(h.icon.as_deref().unwrap_or("server")))
+                .path(icons::asset_path(icon_name))
                 .size(px(13.))
                 .flex_none()
                 .text_color(rgb(dot))
@@ -1663,7 +1863,11 @@ impl AppUi {
 
     fn render_titlebar(&self, tabs_overflow: bool, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let tabs: Vec<AnyElement> = self.tabs.iter().map(|h| self.tab_button(h, cx)).collect();
+        let tabs: Vec<AnyElement> = self
+            .tabs
+            .iter()
+            .map(|h| self.tab_button(h, cx))
+            .collect();
         // tab 条视口：相对定位裁切容器，内部 strip 绝对定位按 -tab_scroll_x
         // 平移——tab 保持自然宽（flex_none 不收缩），溢出部分被视口裁掉。
         let viewport = div()
@@ -1793,17 +1997,20 @@ impl AppUi {
     }
 
     pub(crate) fn host_is_live(&self, cx: &App, host: &str, port: u16) -> bool {
-        let in_tabs = self.tabs.iter().any(|h| match &h.read(cx).kind {
-            TabKind::Live { session, .. } => {
-                session.params.host == host && session.params.port == port
-            }
-            _ => false,
+        let in_tabs = self.tabs.iter().any(|h| match h {
+            AnyHost::Ssh(h) => match &h.read(cx).kind {
+                TabKind::Live { session, .. } => {
+                    session.params.host == host && session.params.port == port
+                }
+                _ => false,
+            },
+            AnyHost::Rdp(_) => false,
         });
         in_tabs
             || self
                 .popped
                 .values()
-                .any(|pw| pw.params.host == host && pw.params.port == port)
+                .any(|pw| matches!(&pw.host, AnyHost::Ssh(_)) && pw.key.1 == host && pw.key.2 == port)
     }
 
     fn render_right(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
@@ -1819,7 +2026,10 @@ impl AppUi {
     /// 同侧栏「树/快捷栏」模式；会话状态独立成页见 [`Self::render_sessions_panel`]）。
     fn render_right_dir(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let host = self.active_host(cx);
+        let host = match self.active_host(cx) {
+            Some(AnyHost::Ssh(h)) => Some(h),
+            _ => None,
+        };
         let host_ref = host.as_ref();
         // 传输区有效高度（窗口过矮时钳制，持久值不动）；树区底部让位。
         let transfer_h =
@@ -1856,20 +2066,38 @@ impl AppUi {
     fn render_sessions_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
         let mut rows: Vec<AnyElement> = Vec::new();
-        for host in &self.tabs {
-            let h = host.read(cx);
-            let (color, state) = h.state_text(&pal, self.loc);
-            let (down, up, dur) = match &h.kind {
-                TabKind::Live { session, opened_at, .. } => {
-                    let (i, o) = session.stats.bytes();
-                    (fmt_bytes(i), fmt_bytes(o), fmt_duration(self.loc, opened_at.elapsed().as_secs()))
-                }
-                _ => ("—".into(), "—".into(), "—".into()),
+        for host_any in &self.tabs {
+            let host = host_any;
+            let h_repr = host.title(cx);
+            let (color, state) = host.state_text(&pal, self.loc, cx);
+            let h_id = host.id(cx);
+            let is_ssh_live = matches!(
+                host,
+                AnyHost::Ssh(h) if matches!(h.read(cx).kind, TabKind::Live { .. })
+            );
+            let (down, up, dur) = match host {
+                AnyHost::Ssh(h) => match &h.read(cx).kind {
+                    TabKind::Live { session, opened_at, .. } => {
+                        let (i, o) = session.stats.bytes();
+                        (fmt_bytes(i), fmt_bytes(o), fmt_duration(self.loc, opened_at.elapsed().as_secs()))
+                    }
+                    _ => ("—".into(), "—".into(), "—".into()),
+                },
+                // RDP 会话无流量口径，展示连接时长于 state 列即可。
+                AnyHost::Rdp(h) => match &h.read(cx).kind {
+                    crate::rdp_host::RdpKind::Live { opened_at, .. } => (
+                        "—".into(),
+                        "—".into(),
+                        fmt_duration(self.loc, opened_at.elapsed().as_secs()),
+                    ),
+                    _ => ("—".into(), "—".into(), "—".into()),
+                },
             };
-            let active = h.id == self.active_id;
-            let stat_tab_id = h.id;
+            let _ = is_ssh_live;
+            let active = h_id == self.active_id;
+            let stat_tab_id = h_id;
             let mut row = div()
-                    .id(("stat", h.id as usize))
+                    .id(("stat", h_id as usize))
                     .flex_col()
                     .gap_1()
                     .px_3()
@@ -1894,7 +2122,7 @@ impl AppUi {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(pal.text))
-                                    .child(h.title.chars().take(16).collect::<String>()),
+                                    .child(h_repr.chars().take(16).collect::<String>()),
                             )
                             .child(
                                 div()
@@ -1917,10 +2145,12 @@ impl AppUi {
                             .child(format!("⏱ {dur}")),
                     );
             // P2P 会话：链路（直连/中继）+ 双端公网出口。
-            if let TabKind::Live { session, .. } = &h.kind {
-                if matches!(session.params.transport, Transport::Iroh { .. }) {
-                    for line in h.net_rows(&pal, self.loc) {
-                        row = row.child(line);
+            if let AnyHost::Ssh(h) = host {
+                if let TabKind::Live { session, .. } = &h.read(cx).kind {
+                    if matches!(session.params.transport, Transport::Iroh { .. }) {
+                        for line in h.read(cx).net_rows(&pal, self.loc) {
+                            row = row.child(line);
+                        }
                     }
                 }
             }
@@ -1993,7 +2223,7 @@ impl AppUi {
             .text_color(rgb(pal.dim))
             .child(div().child(crate::i18n::t(cx, crate::i18n::Tr::SessionStatus)));
         if let Some(host) = self.active_host(cx) {
-            let name: String = host.read(cx).title.chars().take(18).collect();
+            let name: String = host.title(cx).chars().take(18).collect();
             row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
         }
         row.into_any_element()
@@ -2153,7 +2383,7 @@ impl AppUi {
 
     fn render_center(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let Some(host) = self.tabs.iter().find(|h| h.read(cx).id == self.active_id) else {
+        let Some(host) = self.tabs.iter().find(|h| h.id(cx) == self.active_id) else {
             return div()
                 .size_full()
                 .flex()
@@ -2175,6 +2405,11 @@ impl AppUi {
         };
         let center_w = self.center_w(win_w);
         let center_h = (win_h - TITLEBAR_H).max(0.);
+        // RDP 宿主：三态渲染（连接日志/桌面视图/失败页）。
+        if let AnyHost::Rdp(rdp_host) = host {
+            return self.render_center_rdp(rdp_host, center_w, center_h, cx);
+        }
+        let AnyHost::Ssh(host) = host else { unreachable!("上面已分派") };
         // 先把渲染所需的宿主数据拷出（避免跨闭包借用 cx）。
         let (title, host_id, kind) = {
             let h = host.read(cx);
@@ -2389,6 +2624,161 @@ impl AppUi {
                     })
                     .into_any_element()
             }
+        }
+    }
+
+    /// RDP 中间区：连接中（日志）/ 桌面 / 失败（重试）三态。
+    fn render_center_rdp(
+        &self,
+        host: &Entity<crate::rdp_host::RdpHost>,
+        center_w: f32,
+        center_h: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let pal = self.theme();
+        let h = host.read(cx);
+        let (title, host_id) = (h.title.clone(), h.id);
+        match &h.kind {
+            crate::rdp_host::RdpKind::Connecting { .. } => div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(center_w))
+                .h(px(center_h))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .items_center()
+                .justify_center()
+                .bg(pal.surface(pal.bg))
+                .child(div().text_size(px(15.)).child(crate::i18n::tf(cx, crate::i18n::Tr::ConnectingTo, &[&title])))
+                .child(h.render_connect_log(cx))
+                .into_any_element(),
+            crate::rdp_host::RdpKind::Live { view, width, height, .. } => div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(center_w))
+                .h(px(center_h))
+                .child(view.clone())
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(center_w))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .h(px(26.))
+                        .bg(pal.surface(pal.panel))
+                        .border_t_1()
+                        .border_color(rgb(pal.divider()))
+                        .child(div().text_size(px(11.)).text_color(rgb(pal.ok)).child("●"))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(pal.muted))
+                                .child(format!("{} · {}x{}", title, width, height)),
+                        )
+                        .child(div().flex_1())
+                        .child({
+                            let hd = host.clone();
+                            div()
+                                .id(("rdp-disconnect", host_id as usize))
+                                .px_2()
+                                .h(px(18.))
+                                .flex()
+                                .items_center()
+                                .rounded_sm()
+                                .text_size(px(11.))
+                                .text_color(rgb(pal.error))
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .hover(|st| st.border_color(rgb(pal.error)))
+                                .child(crate::i18n::t(cx, crate::i18n::Tr::Disconnect))
+                                .on_click(
+                                    move |_ev: &ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                                        hd.update(cx, |h, cx| h.disconnect(cx));
+                                    },
+                                )
+                        }),
+                )
+                .into_any_element(),
+            crate::rdp_host::RdpKind::Failed { error, .. } => div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(center_w))
+                .h(px(center_h))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(pal.surface(pal.bg))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .text_color(rgb(pal.error))
+                        .child(crate::i18n::tf(cx, crate::i18n::Tr::ConnFailed, &[&title])),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(pal.muted))
+                        .max_w(px(480.))
+                        .child(error.clone()),
+                )
+                .child(h.render_connect_log(cx))
+                .child({
+                    let hr = host.clone();
+                    let this_close = cx.entity().clone();
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id(("rdp-retry", host_id as usize))
+                                .h(px(30.))
+                                .px_5()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .bg(rgb(pal.accent))
+                                .text_color(rgb(pal.accent_dark))
+                                .text_size(px(13.))
+                                .hover(|st| st.bg(rgb(pal.accent)))
+                                .child(crate::i18n::t(cx, crate::i18n::Tr::Reconnect))
+                                .on_click(
+                                    move |_ev: &ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                                        hr.update(cx, |h, cx| h.retry(cx));
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("rdp-close", host_id as usize))
+                                .h(px(30.))
+                                .px_5()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .text_color(rgb(pal.muted))
+                                .text_size(px(13.))
+                                .hover(|st| st.border_color(rgb(pal.error)))
+                                .child(crate::i18n::t(cx, crate::i18n::Tr::Close))
+                                .on_click(
+                                    move |_ev: &ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                                        this_close.update(cx, |ui, cx| ui.close_tab_by_id(host_id, cx));
+                                    },
+                                ),
+                        )
+                })
+                .into_any_element(),
         }
     }
 

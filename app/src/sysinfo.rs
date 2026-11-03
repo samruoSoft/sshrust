@@ -644,7 +644,10 @@ impl crate::app_ui::AppUi {
     /// 系统信息页右面板（右面板区域整页：标题行 + 滚动内容 + 宽度拖柄）。
     pub(crate) fn render_sys_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let host = self.active_host(cx);
+        let host = match self.active_host(cx) {
+            Some(crate::app_ui::AnyHost::Ssh(h)) => Some(h),
+            _ => None,
+        };
         div()
             .id("right-panel-sys")
             .absolute()

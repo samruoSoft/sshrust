@@ -17,6 +17,17 @@ serde_json = "1"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sys-locale = "0.3.2"
 rfd = "0.15"
+ironrdp-connector = "=0.12.0"
+ironrdp-session = "=0.13.0"
+ironrdp-graphics = "=0.11.0"
+ironrdp-input = "=0.9.0"
+ironrdp-tokio = "=0.12.0"
+ironrdp-async = "=0.12.0"
+ironrdp-tls = { version = "=0.3.0", features = ["rustls-ring"] }
+ironrdp-pdu = "=0.11.0"
+flume = "0.11"
+image = { version = "0.25", default-features = false }
+smallvec = "1.6"
 
 [dev-dependencies]
 gpui = { version = "=0.2.2", features = ["test-support"] }

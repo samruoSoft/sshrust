@@ -45,6 +45,7 @@ pub(crate) struct ServerFormOutput {
     pub username: String,
     pub auth: StoredAuth,
     pub mode: ConnectMode,
+    pub protocol: crate::db::Protocol,
 }
 
 /// 打开表单时的初始数据：None = 新增；Some((节点 id, 名称, 数据, 节点图标)) = 编辑。
@@ -68,6 +69,8 @@ pub struct ServiceEditForm {
     auth_mode: AuthMode,
     /// 连接方式：IP 直连 / iroh P2P（地址字段随之切换：主机名 ↔ NodeID 多行）。
     conn_mode: ConnectMode,
+    /// 连接协议（SSH|RDP）；RDP：端口默认 3389、仅密码认证、仅 IP 直连。
+    proto: crate::db::Protocol,
     /// NodeID 编辑（多行、自动换行）：64 hex 单行放不下。
     node_f: Entity<TextArea>,
     error: Option<String>,
@@ -117,6 +120,7 @@ impl ServiceEditForm {
             }),
             auth_mode: AuthMode::Password,
             conn_mode: ConnectMode::Ip,
+            proto: load.as_ref().map(|(_,_,d,_)| d.protocol).unwrap_or_default(),
             node_f: cx.new(|cx| TextArea::new("", 2, cx)),
             error: None,
             notice: None,
@@ -144,6 +148,7 @@ impl ServiceEditForm {
                     .update(cx, |f, cx| f.set_value(data.username.clone(), cx));
                 self.alias_f.update(cx, |f, cx| f.set_value(name, cx));
                 self.conn_mode = data.mode;
+                self.proto = data.protocol;
                 self.node_f
                     .update(cx, |f, cx| f.set_value(data.host.clone(), cx));
                 match &data.auth {
@@ -176,6 +181,7 @@ impl ServiceEditForm {
                 self.node_f.update(cx, |f, cx| f.set_value("", cx));
                 self.auth_mode = AuthMode::Password;
                 self.conn_mode = ConnectMode::Ip;
+                self.proto = crate::db::Protocol::Ssh;
             }
         }
         cx.notify();
@@ -342,22 +348,55 @@ impl ServiceEditForm {
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let params = match self.collect_params(cx) {
-            Ok(p) => p,
-            Err(msg) => {
-                self.notice = None;
-                self.error = Some(msg);
-                cx.notify();
-                return;
-            }
-        };
+        // collect_params 是 SSH 专用（russh 绑定）；RDP 走 collect_output 取参数。
         let title = self.display_target(cx);
         let icon = icons::icon_for_name(&title, "server");
-        if let Some(main) = self.main.upgrade() {
-            let _ = main.update(cx, |ui, cx| {
-                ui.open_connecting_tab(title, params, Some(icon), cx);
-                ui.activate_main_window(cx);
-            });
+        match self.proto {
+            crate::db::Protocol::Ssh => {
+                let params = match self.collect_params(cx) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        self.notice = None;
+                        self.error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
+                };
+                if let Some(main) = self.main.upgrade() {
+                    let _ = main.update(cx, |ui, cx| {
+                        ui.open_connecting_tab(title, params, Some(icon), cx);
+                        ui.activate_main_window(cx);
+                    });
+                }
+            }
+            crate::db::Protocol::Rdp => {
+                // collect_output 已做 RDP 校验（Ip+密码）；端口空则默认 3389。
+                let mut out = match self.collect_output(cx) {
+                    Some(o) => o,
+                    None => {
+                        cx.notify();
+                        return;
+                    }
+                };
+                if out.port == 0 {
+                    out.port = 3389;
+                }
+                let rdp_params = crate::rdp::RdpParams {
+                    host: out.host.clone(),
+                    port: out.port,
+                    username: out.username.clone(),
+                    password: match &out.auth {
+                        StoredAuth::Password(Some(p)) => p.clone(),
+                        _ => String::new(),
+                    },
+                };
+                if let Some(main) = self.main.upgrade() {
+                    let _ = main.update(cx, |ui, cx| {
+                        ui.open_connecting_rdp(title, rdp_params, Some(icon), cx);
+                        ui.activate_main_window(cx);
+                    });
+                }
+            }
         }
         // 对话框语义：连接已受理即关窗（校验失败在上面提前 return 保持打开）。
         window.remove_window();
@@ -474,6 +513,18 @@ impl ServiceEditForm {
             return None;
         }
         let _ = transport;
+        if matches!(self.proto, crate::db::Protocol::Rdp) {
+            if matches!(self.conn_mode, ConnectMode::Iroh) {
+                self.error =
+                    Some(crate::i18n::t(cx, crate::i18n::Tr::ErrRdpIrohUnsupported).into());
+                return None;
+            }
+            if matches!(self.auth_mode, AuthMode::Key) {
+                self.error =
+                    Some(crate::i18n::t(cx, crate::i18n::Tr::ErrRdpPasswordOnly).into());
+                return None;
+            }
+        }
         let user = self.user_f.read(cx).value();
         let alias = self.alias_f.read(cx).value().trim().to_string();
         let auth = match self.auth_mode {
@@ -507,6 +558,7 @@ impl ServiceEditForm {
             username: user,
             auth,
             mode: self.conn_mode,
+            protocol: self.proto,
         })
     }
 
@@ -619,6 +671,41 @@ impl Render for ServiceEditForm {
                     .child(div().flex_1().min_w_0().child(field(&self.alias_f)))
                     .child(self.icon_square(cx)),
             )
+                // 协议行：SSH / 远程桌面（RDP）。RDP 时：端口默认 3389、
+                // 认证锁密码、连接方式锁 IP（联动在此处一次性落位）。
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().w(px(72.)).flex_none().text_color(rgb(pal.muted)).child(tr(crate::i18n::Tr::LabelProtocol)))
+                        .child(kit_form::segmented(
+                            "conn-proto",
+                            &[
+                                (tr(crate::i18n::Tr::ProtoSsh), crate::db::Protocol::Ssh),
+                                (tr(crate::i18n::Tr::ProtoRdp), crate::db::Protocol::Rdp),
+                            ],
+                            self.proto,
+                            kit,
+                            cx,
+                            |this, proto, _window, cx| {
+                                if this.proto != proto {
+                                    this.proto = proto;
+                                    match proto {
+                                        crate::db::Protocol::Rdp => {
+                                            this.conn_mode = ConnectMode::Ip;
+                                            this.auth_mode = AuthMode::Password;
+                                            this.port_f.update(cx, |f, cx| f.set_value("3389".to_string(), cx));
+                                        }
+                                        crate::db::Protocol::Ssh => {
+                                            this.port_f.update(cx, |f, cx| f.set_value("22".to_string(), cx));
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            },
+                        )),
+                )
                 .child(
                     div()
                         .flex()

@@ -750,7 +750,10 @@ impl crate::app_ui::AppUi {
     /// 进程详细钉底 + 宽度拖柄）。
     pub(crate) fn render_procs_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let host = self.active_host(cx);
+        let host = match self.active_host(cx) {
+            Some(crate::app_ui::AnyHost::Ssh(h)) => Some(h),
+            _ => None,
+        };
         // 窗口过矮时钳生效值（持久值不动）。
         let detail_h = self.procs_detail_h.min(procs_detail_max_h(win_h));
         div()

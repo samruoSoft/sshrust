@@ -41,9 +41,9 @@ pub(crate) struct ConnWin {
     pub window: WindowHandle<ConnectionWindow>,
     pub entity: Entity<ConnectionWindow>,
     /// 弹出的宿主（收回判定用；随登记增删）。
-    pub host: Entity<SessionHost>,
-    /// 会话连接参数（host:port 去重/在线判定快照，避免逐帧读实体）。
-    pub params: sshrust_core::ConnectParams,
+    pub host: crate::app_ui::AnyHost,
+    /// 连接键快照 (协议, host, port)：去重/在线判定，避免逐帧读实体。
+    pub key: (crate::db::Protocol, String, u16),
 }
 
 /// 连接窗自身的右面板宽度拖拽标记（与主窗 RightWidthDrag 分立：gpui 的
@@ -52,7 +52,7 @@ pub(crate) struct ConnWin {
 struct ConnWidthDrag(Arc<Mutex<Option<(f32, f32)>>>);
 
 pub struct ConnectionWindow {
-    pub(crate) host: Option<Entity<SessionHost>>,
+    pub(crate) host: Option<crate::app_ui::AnyHost>,
     main: WeakEntity<AppUi>,
     scroll: Entity<scroll_area::ScrollAreaState>,
     /// 会话已断开的转 Failed 文案（收回主窗口时生效）。
@@ -83,7 +83,7 @@ pub struct ConnectionWindow {
 
 impl ConnectionWindow {
     pub fn new(
-        host: Entity<SessionHost>,
+        host: crate::app_ui::AnyHost,
         main: WeakEntity<AppUi>,
         scroll_owner: usize,
         cx: &mut Context<Self>,
@@ -91,25 +91,34 @@ impl ConnectionWindow {
         let scroll = cx.new(|_| scroll_area::ScrollAreaState::new(scroll_owner));
         cx.observe(&scroll, |_, _, cx| cx.notify()).detach();
         // 宿主数据变化（探针/传输/cwd/断开…）联动本窗重绘。
-        cx.observe(&host, |_, _, cx| cx.notify()).detach();
-        // 壳位事件自理：目录树右键 / 上传覆盖确认 / 浮条提示
-        //（Closed 由主窗统一处理——关本窗并收回，见模块注释）。
-        cx.subscribe(&host, |this, host, ev: &HostEvent, cx| match ev {
-            HostEvent::DirMenu { id, position } => this.on_dir_menu(host, *id, *position, cx),
-            HostEvent::ConfirmOverwrite { files, remote_dir, conflicts } => {
-                this.confirm_overwrite = Some(crate::transfer::ConfirmOverwrite {
-                    modal: ui_kit::base::modal::ModalHandle::new(cx),
-                    files: files.clone(),
-                    remote_dir: remote_dir.clone(),
-                    conflicts: *conflicts,
-                    host_id: host.read(cx).id,
-                });
-                cx.notify();
+        // 壳位事件自理（SSH 宿主：目录树右键/覆盖确认/浮条）；
+        // RDP 宿主无壳位事件，Closed 由主窗统一处理。
+        match &host {
+            crate::app_ui::AnyHost::Ssh(h) => {
+                cx.observe(h, |_, _, cx| cx.notify()).detach();
+                cx.subscribe(h, |this, h, ev: &HostEvent, cx| match ev {
+                    HostEvent::DirMenu { id, position } => {
+                        this.on_dir_menu(h.clone(), *id, *position, cx)
+                    }
+                    HostEvent::ConfirmOverwrite { files, remote_dir, conflicts } => {
+                        this.confirm_overwrite = Some(crate::transfer::ConfirmOverwrite {
+                            modal: ui_kit::base::modal::ModalHandle::new(cx),
+                            files: files.clone(),
+                            remote_dir: remote_dir.clone(),
+                            conflicts: *conflicts,
+                            host_id: h.read(cx).id,
+                        });
+                        cx.notify();
+                    }
+                    HostEvent::Notice(msg) => this.show_notice(msg.clone(), cx),
+                    HostEvent::Closed { .. } => {}
+                })
+                .detach();
             }
-            HostEvent::Notice(msg) => this.show_notice(msg.clone(), cx),
-            HostEvent::Closed { .. } => {}
-        })
-        .detach();
+            crate::app_ui::AnyHost::Rdp(h) => {
+                cx.observe(h, |_, _, cx| cx.notify()).detach();
+            }
+        }
         // 语言/背景/主题即时生效。
         cx.observe_global::<crate::i18n::I18nGlobal>(|_, cx| cx.notify()).detach();
         cx.observe_global::<theme::BgGlobal>(|_, cx| cx.notify()).detach();
@@ -132,9 +141,11 @@ impl ConnectionWindow {
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(crate::procs::DETAIL_DEFAULT_H)
             .max(crate::procs::DETAIL_MIN_H);
-        // 宿主进窗即接管面板闸门（默认目录页可见 → 立即取数）。
-        let interest = Interest { dir: true, sys: false, procs: false };
-        host.update(cx, |h, cx| h.set_interest(interest, cx));
+        // SSH 宿主进窗即接管面板闸门（默认目录页可见 → 立即取数）。
+        if let crate::app_ui::AnyHost::Ssh(h) = &host {
+            let interest = Interest { dir: true, sys: false, procs: false };
+            h.update(cx, |h, cx| h.set_interest(interest, cx));
+        }
 
         Self {
             host: Some(host),
@@ -157,15 +168,16 @@ impl ConnectionWindow {
         }
     }
 
-    /// 当前面板状态 → 宿主 interest。
+    /// 当前面板状态 → 宿主 interest（SSH 数据面；RDP 无面板数据）。
     fn sync_interest(&mut self, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return };
-        let i = Interest {
-            dir: self.right_open && self.right_page == RightPage::Dir,
-            sys: self.right_open && self.right_page == RightPage::SysInfo,
-            procs: self.right_open && self.right_page == RightPage::Processes,
-        };
-        host.update(cx, |h, cx| h.set_interest(i, cx));
+        if let Some(crate::app_ui::AnyHost::Ssh(host)) = self.host.clone() {
+            let i = Interest {
+                dir: self.right_open && self.right_page == RightPage::Dir,
+                sys: self.right_open && self.right_page == RightPage::SysInfo,
+                procs: self.right_open && self.right_page == RightPage::Processes,
+            };
+            host.update(cx, |h, cx| h.set_interest(i, cx));
+        }
         cx.notify();
     }
 
@@ -202,11 +214,21 @@ impl ConnectionWindow {
 
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(host) = &self.host {
-            if let Some(session) = host.read(cx).live_session() {
-                let reason =
-                    crate::i18n::t(cx, crate::i18n::Tr::ReasonManualDisconnect).to_string();
-                session.close();
-                self.closed = Some(reason);
+            match host {
+                crate::app_ui::AnyHost::Ssh(h) => {
+                    if let Some(session) = h.read(cx).live_session() {
+                        let reason =
+                            crate::i18n::t(cx, crate::i18n::Tr::ReasonManualDisconnect).to_string();
+                        session.close();
+                        self.closed = Some(reason);
+                    }
+                }
+                crate::app_ui::AnyHost::Rdp(h) => {
+                    let reason =
+                        crate::i18n::t(cx, crate::i18n::Tr::ReasonManualDisconnect).to_string();
+                    h.update(cx, |h, cx| h.disconnect(cx));
+                    self.closed = Some(reason);
+                }
             }
         }
         self.merge_back(window, cx);
@@ -241,7 +263,7 @@ impl ConnectionWindow {
 
     /// 连接窗菜单只服务目录树（下载/上传）；执行作用于本窗宿主。
     fn run_menu_action(&mut self, action: ConnMenuAction, cx: &mut Context<Self>) {
-        let Some(host) = self.host.clone() else { return };
+        let Some(crate::app_ui::AnyHost::Ssh(host)) = self.host.clone() else { return };
         match action {
             ConnMenuAction::DirDownload(path) => {
                 host.update(cx, |h, cx| h.start_download(&path, cx));
@@ -262,13 +284,16 @@ impl ConnectionWindow {
 
     // ---------- 渲染 ----------
 
-    fn render_toolbar(&self, host: &Entity<SessionHost>, w: f32, cx: &Context<Self>) -> AnyElement {
+    fn render_toolbar(&self, host: &crate::app_ui::AnyHost, w: f32, cx: &Context<Self>) -> AnyElement {
         let pal = theme::current(cx);
-        let h = host.read(cx);
-        let (title, icon, host_id) = (h.title.clone(), h.icon.clone(), h.id);
-        let target_user = h.live_session().map(|s| {
-            format!("{}:{} · {}", s.params.host, s.params.port, s.params.username)
-        });
+        let (title, icon, host_id) = (host.title(cx), host.icon(cx), host.id(cx));
+        let target_user = if let crate::app_ui::AnyHost::Ssh(h) = host {
+            h.read(cx).live_session().map(|s| {
+                format!("{}:{} · {}", s.params.host, s.params.port, s.params.username)
+            })
+        } else {
+            None
+        };
         let leading = match icon {
             Some(icon_name) => gpui::svg()
                 .path(icons::asset_path(&icon_name))
@@ -461,7 +486,7 @@ impl ConnectionWindow {
     /// 中间区：连接中 / 终端 / 失败三态（连接中/失败复用宿主的日志与重试渲染）。
     fn render_center(
         &self,
-        host: &Entity<SessionHost>,
+        host: &crate::app_ui::AnyHost,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -472,6 +497,108 @@ impl ConnectionWindow {
         };
         let center_w = self.center_w(w);
         let center_h = (h - 30. - 26.).max(0.);
+        // RDP 宿主：桌面视图 + 底部状态条（分辨率/断开）。
+        if let crate::app_ui::AnyHost::Rdp(rh) = host {
+            let hh = rh.read(cx);
+            let (title, host_id) = (hh.title.clone(), hh.id);
+            return match &hh.kind {
+                crate::rdp_host::RdpKind::Connecting { .. } => div()
+                    .absolute()
+                    .top(px(30.))
+                    .left_0()
+                    .w(px(center_w))
+                    .h(px(center_h))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .items_center()
+                    .justify_center()
+                    .bg(pal.surface(pal.bg))
+                    .child(div().text_size(px(15.)).child(crate::i18n::tf(cx, crate::i18n::Tr::ConnectingTo, &[&title])))
+                    .child(hh.render_connect_log(cx))
+                    .into_any_element(),
+                crate::rdp_host::RdpKind::Live { view, width, height, .. } => div()
+                    .absolute()
+                    .top(px(30.))
+                    .left_0()
+                    .w(px(center_w))
+                    .h(px(center_h))
+                    .child(view.clone())
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px((h - 26.).max(0.)))
+                            .left_0()
+                            .w(px(center_w))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .h(px(26.))
+                            .bg(pal.surface(pal.panel))
+                            .border_t_1()
+                            .border_color(rgb(pal.divider()))
+                            .child(div().text_size(px(11.)).text_color(rgb(pal.ok)).child("●"))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(pal.muted))
+                                    .child(format!("{} · {}x{}", title, width, height)),
+                            ),
+                    )
+                    .into_any_element(),
+                crate::rdp_host::RdpKind::Failed { error, .. } => div()
+                    .absolute()
+                    .top(px(30.))
+                    .left_0()
+                    .w(px(center_w))
+                    .h(px(center_h))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .bg(pal.surface(pal.bg))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .text_color(rgb(pal.error))
+                            .child(crate::i18n::tf(cx, crate::i18n::Tr::ConnFailed, &[&title])),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(pal.muted))
+                            .max_w(px(480.))
+                            .child(error.clone()),
+                    )
+                    .child(hh.render_connect_log(cx))
+                    .child({
+                        let hr = rh.clone();
+                        div().flex().gap_3().child(
+                            div()
+                                .id(("conn-rdp-retry", host_id as usize))
+                                .h(px(30.))
+                                .px_5()
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .bg(rgb(pal.accent))
+                                .text_color(rgb(pal.accent_dark))
+                                .text_size(px(13.))
+                                .hover(|st| st.bg(rgb(pal.accent)))
+                                .child(crate::i18n::t(cx, crate::i18n::Tr::Reconnect))
+                                .on_click(
+                                    move |_ev: &gpui::ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                                        hr.update(cx, |hh, cx| hh.retry(cx));
+                                    },
+                                ),
+                        )
+                    })
+                    .into_any_element(),
+            };
+        }
+        let crate::app_ui::AnyHost::Ssh(host) = host else { unreachable!() };
         let (title, host_id, kind) = {
             let hh = host.read(cx);
             (hh.title.clone(), hh.id, hh.kind.clone())
@@ -974,7 +1101,7 @@ impl ConnectionWindow {
                         |this, _ev, _window, cx| {
                             if let Some(c) = this.confirm_overwrite.take() {
                                 let (files, dir, host_id) = (c.files, c.remote_dir, c.host_id);
-                                if let Some(h) = this.host_by_id(cx, host_id) {
+                                if let Some(h) = this.ssh_host_by_id(cx, host_id) {
                                     h.update(cx, |h, cx| h.enqueue_uploads(files, &dir, cx));
                                 }
                             }
@@ -996,9 +1123,9 @@ impl ConnectionWindow {
         ))
     }
 
-    fn host_by_id(&self, cx: &App, id: u64) -> Option<Entity<SessionHost>> {
+    fn ssh_host_by_id(&self, cx: &App, id: u64) -> Option<Entity<SessionHost>> {
         match &self.host {
-            Some(h) if h.read(cx).id == id => Some(h.clone()),
+            Some(crate::app_ui::AnyHost::Ssh(h)) if h.read(cx).id == id => Some(h.clone()),
             _ => None,
         }
     }
@@ -1081,11 +1208,17 @@ impl Render for ConnectionWindow {
                 .bg(theme::current(cx).surface(theme::current(cx).bg))
                 .into_any_element();
         };
+        // RDP 宿主：工具栏/中间区分派（右面板隐藏——桌面即内容）。
+        let is_ssh = matches!(host, crate::app_ui::AnyHost::Ssh(_));
         let toolbar = self.render_toolbar(&host, w, cx);
         let center = self.render_center(&host, window, cx);
-        let right = self
-            .right_open
-            .then(|| self.render_right(Some(&host), h, cx));
+        // RDP 无右面板（桌面即内容）；SSH 宿主保持三页。
+        let right = self.right_open.then(|| match &host {
+            crate::app_ui::AnyHost::Ssh(ssh_host) => {
+                self.render_right(Some(ssh_host), h, cx)
+            }
+            crate::app_ui::AnyHost::Rdp(_) => div().into_any_element(),
+        });
         let right_toolbar = self.render_right_toolbar(h, cx);
         let overlay = self.render_menu_overlay(window, cx);
         let overwrite = self.render_overwrite_modal(cx);

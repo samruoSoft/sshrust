@@ -332,6 +332,18 @@ pub enum Tr {
     MenuConnect,
     /// 服务器右键：直接在独立连接窗中连接（不经主窗 tab）。
     MenuConnectWindow,
+    /// 服务器协议：SSH / RDP（远程桌面）。
+    ProtoSsh,
+    ProtoRdp,
+    /// RDP 连接步骤。
+    RdpStepTls,
+    RdpStepNla,
+    RdpStepSession,
+    RdpStepFrame,
+    /// RDP 表单校验。
+    ErrRdpIrohUnsupported,
+    ErrRdpPasswordOnly,
+    LabelProtocol,
     /// 「编辑…」
     MenuEdit,
     MenuPopTab,
@@ -777,6 +789,23 @@ impl Tr {
             Tr::MenuNewSubfolder => m!(loc, "新增子文件夹", "New Subfolder"),
             Tr::MenuConnect => m!(loc, "连接", "Connect"),
             Tr::MenuConnectWindow => m!(loc, "在独立窗口中连接", "Connect in New Window"),
+            Tr::ProtoSsh => m!(loc, "SSH", "SSH"),
+            Tr::ProtoRdp => m!(loc, "远程桌面 (RDP)", "Remote Desktop (RDP)"),
+            Tr::RdpStepTls => m!(loc, "建立加密通道（TLS）", "Establish secure channel (TLS)"),
+            Tr::RdpStepNla => m!(loc, "网络级认证（NLA）", "Network Level Authentication (NLA)"),
+            Tr::RdpStepSession => m!(loc, "协商远程会话", "Negotiate remote session"),
+            Tr::RdpStepFrame => m!(loc, "收到首帧画面", "First frame received"),
+            Tr::ErrRdpIrohUnsupported => m!(
+                loc,
+                "远程桌面暂不支持 P2P 连接，请使用 IP 直连",
+                "Remote Desktop does not support P2P yet; use direct IP"
+            ),
+            Tr::LabelProtocol => m!(loc, "协议", "Protocol"),
+            Tr::ErrRdpPasswordOnly => m!(
+                loc,
+                "远程桌面仅支持密码认证",
+                "Remote Desktop supports password auth only"
+            ),
             Tr::MenuEdit => m!(loc, "编辑…", "Edit…"),
             Tr::MenuPopTab => m!(loc, "弹出独立窗口", "Pop Out to Window"),
             Tr::MenuPopTabDisabled => m!(

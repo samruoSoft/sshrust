@@ -78,6 +78,15 @@ hundred MB.
   directory/SFTP transfers, system info and process panels travel with the window,
   just like the main window; hosts move freely between window and main window
   (session intact, panel state preserved) and window geometry is remembered
+- **Remote desktop (RDP)**: connect to Windows machines (3389) as a second
+  protocol next to SSH — pick "Remote Desktop (RDP)" in the server form and get
+  the graphical desktop with full keyboard/mouse control; NLA auth (automatic
+  fallback to standard RDP security), staged connection log, in-place retry, and
+  RDP sessions live side-by-side with SSH tabs. Current limits: direct TCP only
+  (P2P/clipboard/audio later), self-signed certs accepted as-is, US-layout
+  scancode mapping. For development, `rdp-mock/` is a standalone in-repo RDP
+  server (build with `cargo build --manifest-path rdp-mock/Cargo.toml`, then
+  point an RDP server entry at 127.0.0.1:33890)
 - **P2P connections**: reach machines behind NAT/firewall via iroh (relay rendezvous +
   QUIC hole punching, end-to-end encrypted); live path indicator (direct / relay / mixed)
   with measured round-trip latency, both endpoints' public IP & ISP, and automatic

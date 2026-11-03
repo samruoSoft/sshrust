@@ -18,6 +18,8 @@ mod icons;
 mod netinfo;
 
 mod procs;
+mod rdp;
+mod rdp_host;
 mod settings_view;
 mod sidebar;
 mod sysinfo;

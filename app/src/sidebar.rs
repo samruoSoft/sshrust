@@ -310,13 +310,13 @@ impl crate::app_ui::AppUi {
             MenuAction::OpenDataDir => open_data_dir(),
             // 目录树传输入口（会话取激活 Live tab；无会话时入队即报错显示在传输行）。
             MenuAction::DirDownload(path) => {
-                // 下载/上传作用于当前激活宿主（目录页的数据源）。
-                if let Some(h) = self.active_host(cx) {
+                // 下载/上传作用于当前激活宿主（目录页的数据源，SSH only）。
+                if let Some(crate::app_ui::AnyHost::Ssh(h)) = self.active_host(cx) {
                     h.update(cx, |h, cx| h.start_download(&path, cx));
                 }
             }
             MenuAction::DirUpload(dir) => {
-                if let Some(h) = self.active_host(cx) {
+                if let Some(crate::app_ui::AnyHost::Ssh(h)) = self.active_host(cx) {
                     h.update(cx, |h, cx| h.start_upload(&dir, cx));
                 }
             }
@@ -956,8 +956,14 @@ impl crate::app_ui::AppUi {
                 MenuAction::OpenDataDir,
             )],
             MenuTarget::Tab(id) => {
-                let live = self.tabs.iter().any(|h| {
-                    h.read(cx).id == *id && matches!(h.read(cx).kind, TabKind::Live { .. })
+                let live = self.tabs.iter().any(|h| match h {
+                    crate::app_ui::AnyHost::Ssh(h) => {
+                        h.read(cx).id == *id && matches!(h.read(cx).kind, TabKind::Live { .. })
+                    }
+                    crate::app_ui::AnyHost::Rdp(h) => {
+                        h.read(cx).id == *id
+                            && matches!(h.read(cx).kind, crate::rdp_host::RdpKind::Live { .. })
+                    }
                 });
                 if live {
                     vec![iitem("external-link", tr(crate::i18n::Tr::MenuPopTab), MenuAction::PopTab(*id))]
@@ -1127,7 +1133,7 @@ mod flow_tests {
             let folder = u.db.insert(NewNode { parent: ROOT_SERVERS, kind: NodeKind::Folder, name: "TF".into() });
             let server = u.db.insert(NewNode {
                 parent: folder.id,
-                kind: NodeKind::Server(ServerData { host: "1.2.3.4".into(), port: 22, username: "u".into(), auth: StoredAuth::Password(None), mode: crate::db::ConnectMode::Ip, iroh_relay: String::new(), iroh_token: String::new(), spec: String::new() }),
+                kind: NodeKind::Server(ServerData { host: "1.2.3.4".into(), port: 22, username: "u".into(), auth: StoredAuth::Password(None), mode: crate::db::ConnectMode::Ip, iroh_relay: String::new(), iroh_token: String::new(), spec: String::new(), protocol: Default::default() }),
                 name: "TS".into(),
             });
             (folder.id, server.id)
@@ -1162,7 +1168,7 @@ mod flow_tests {
                 let folder = u.db.insert(NewNode { parent: ROOT_SERVERS, kind: NodeKind::Folder, name: "TF".into() });
                 u.db.insert(NewNode {
                     parent: folder.id,
-                    kind: NodeKind::Server(ServerData { host: "1.2.3.4".into(), port: 22, username: "u".into(), auth: StoredAuth::Password(None), mode: crate::db::ConnectMode::Ip, iroh_relay: String::new(), iroh_token: String::new(), spec: String::new() }),
+                    kind: NodeKind::Server(ServerData { host: "1.2.3.4".into(), port: 22, username: "u".into(), auth: StoredAuth::Password(None), mode: crate::db::ConnectMode::Ip, iroh_relay: String::new(), iroh_token: String::new(), spec: String::new(), protocol: Default::default() }),
                     name: "TS".into(),
                 });
                 u.refresh_tree(cx);
@@ -1250,7 +1256,7 @@ mod flow_tests {
             ui.update(app, |u, _| {
                 u.db.insert(NewNode {
                     parent: ROOT_SERVERS,
-                    kind: NodeKind::Server(ServerData { host: "1.2.3.4".into(), port: 22, username: "u".into(), auth: StoredAuth::Password(None), mode: crate::db::ConnectMode::Ip, iroh_relay: String::new(), iroh_token: String::new(), spec: String::new() }),
+                    kind: NodeKind::Server(ServerData { host: "1.2.3.4".into(), port: 22, username: "u".into(), auth: StoredAuth::Password(None), mode: crate::db::ConnectMode::Ip, iroh_relay: String::new(), iroh_token: String::new(), spec: String::new(), protocol: Default::default() }),
                     name: "TS".into(),
                 })
                 .id

@@ -30,6 +30,15 @@ pub enum ConnectMode {
     Iroh,
 }
 
+/// 服务器协议：SSH（默认）或 RDP 远程桌面（TCP 3389，用户名+密码）。
+/// 与 ConnectMode 正交：RDP 本轮仅支持 Ip 直连（表单层联动限制）。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    #[default]
+    Ssh,
+    Rdp,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ServerData {
     /// Ip 模式 = 主机名/IP；Iroh 模式 = 目标 agent 的 NodeID（64 hex）。
@@ -49,6 +58,9 @@ pub struct ServerData {
     /// 机器配置摘要（如 "2C 4G 60G"；登录后从系统信息捕获，展示在树行徽章）。
     #[serde(default)]
     pub spec: String,
+    /// 连接协议（旧库缺省 = SSH）。
+    #[serde(default)]
+    pub protocol: Protocol,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -86,6 +98,7 @@ impl NodeKind {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             })),
             "command" => NodeKind::Command(serde_json::from_str(data).unwrap_or_default()),
             _ => NodeKind::Folder,
@@ -211,6 +224,7 @@ impl Db {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             };
             let _ = self.insert_raw(NewNode {
                 parent: ROOT_SERVERS,
@@ -591,6 +605,7 @@ mod tests {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             }),
             name: "web".into(),
         });
@@ -629,6 +644,7 @@ mod tests {
                 iroh_relay: "https://relay.example.com".into(),
                 iroh_token: "tok".into(),
                 spec: String::new(),
+                protocol: Default::default(),
             }),
             name: "p2p".into(),
         });
@@ -660,6 +676,7 @@ mod tests {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             }),
             name: "web".into(),
         });
@@ -700,6 +717,7 @@ mod tests {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             }),
             name: "db".into(),
         });
@@ -742,6 +760,7 @@ mod tests {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             }),
             name: "old".into(),
         });
@@ -757,6 +776,7 @@ mod tests {
                 iroh_relay: String::new(),
                 iroh_token: String::new(),
                 spec: String::new(),
+                protocol: Default::default(),
             }),
         );
         // 仍是同一节点（数量不变、id 不变、parent/sort 保留），内容已替换。
