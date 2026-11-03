@@ -145,22 +145,22 @@ async fn session_rtt(session: &Session) -> Option<u64> {
     Some(t0.elapsed().as_millis() as u64)
 }
 
-/// iroh 会话网络探测入口（连接成功后调用一次）：结果逐项写入 `AppUi.net_data`。
-/// 链路 → 本端 → 对端顺序推进，先到先显示；随后**常驻轮询链路**（每 5s）——
-/// iroh 是「先中继打通、后打洞升级直连」，一次性快照会把升级中的会话误标为中继。
+/// iroh 会话网络探测入口（连接成功后由宿主 go_live 调用）：结果逐项写入
+/// 宿主的 `net` 字段。链路 → 本端 → 对端顺序推进，先到先显示；随后**常驻
+/// 轮询链路**（每 5s）——iroh 是「先中继打通、后打洞升级直连」，一次性快照
+/// 会把升级中的会话误标为中继。
 pub(crate) async fn probe(
-    tab_id: u64,
     node: String,
     relay: Option<String>,
     token: Option<String>,
     session: Session,
-    this: gpui::WeakEntity<crate::app_ui::AppUi>,
+    this: gpui::WeakEntity<crate::host::SessionHost>,
     cx: &mut gpui::AsyncApp,
 ) {
     let mut net = NetInfo::default();
 
     net.path = Some(query_path(&node, relay.as_deref(), token.as_deref()).await);
-    push(&this, cx, tab_id, &net).await;
+    push(&this, cx, &net).await;
 
     net.local = Some(
         super::RUNTIME
@@ -170,13 +170,13 @@ pub(crate) async fn probe(
             .await
             .expect("join local net probe"),
     );
-    push(&this, cx, tab_id, &net).await;
+    push(&this, cx, &net).await;
 
     net.remote = Some(remote_ip_info(&session).await);
-    push(&this, cx, tab_id, &net).await;
+    push(&this, cx, &net).await;
 
     // 链路轮询：中继→直连的升级可能发生在连接后数秒乃至网络变化时。
-    // 变化才推 UI；tab 关闭（net_data 条目被清）或连续查询失败即停。
+    // 变化才推 UI；宿主被丢弃（弱引用升级失败）或连续查询失败即停。
     // 计时器必须用 gpui 的 background_executor：本任务跑在 gpui 执行器上，
     // tokio::time::sleep 需要 tokio reactor 上下文（Handle::current 直接 panic）。
     let mut failures = 0u32;
@@ -194,7 +194,7 @@ pub(crate) async fn probe(
         if round % 4 == 0 {
             if let Some(ms) = session_rtt(&session).await {
                 net.rtt_ms = Some(ms);
-                if !push(&this, cx, tab_id, &net).await {
+                if !push(&this, cx, &net).await {
                     return;
                 }
             }
@@ -222,7 +222,7 @@ pub(crate) async fn probe(
                     updated = true;
                 }
             }
-            if updated && !push(&this, cx, tab_id, &net).await {
+            if updated && !push(&this, cx, &net).await {
                 return;
             }
         }
@@ -235,7 +235,7 @@ pub(crate) async fn probe(
                 };
                 if changed {
                     net.path = Some(Ok(p.clone()));
-                    if !push(&this, cx, tab_id, &net).await {
+                    if !push(&this, cx, &net).await {
                         return;
                     }
                 }
@@ -255,7 +255,7 @@ pub(crate) async fn probe(
             }
             Err(_) => {
                 failures += 1;
-                if failures >= 3 || !push(&this, cx, tab_id, &net).await {
+                if failures >= 3 || !push(&this, cx, &net).await {
                     return;
                 }
             }
@@ -263,24 +263,18 @@ pub(crate) async fn probe(
     }
 }
 
-/// 写入 tab 的网络情况。返回 false = tab 已关闭（net_data 条目被清）或窗口已亡，
+/// 写入宿主的网络情况。返回 false = 宿主已被丢弃（tab 关闭/会话移除），
 /// 调用方据此终止探测。
 async fn push(
-    this: &gpui::WeakEntity<crate::app_ui::AppUi>,
+    this: &gpui::WeakEntity<crate::host::SessionHost>,
     cx: &mut gpui::AsyncApp,
-    tab_id: u64,
     net: &NetInfo,
 ) -> bool {
-    this.update(cx, |ui, cx| {
-        if ui.net_data.contains_key(&tab_id) {
-            ui.net_data.insert(tab_id, net.clone());
-            cx.notify();
-            true
-        } else {
-            false
-        }
+    this.update(cx, |h, cx| {
+        h.net = Some(net.clone());
+        cx.notify();
     })
-    .unwrap_or(false)
+    .is_ok()
 }
 
 #[cfg(test)]

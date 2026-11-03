@@ -4,17 +4,19 @@
 mod about;
 mod app_ui;
 mod assets;
+mod conn_window;
 mod db;
 mod dir_panel;
 mod form_command_edit;
 mod form_folder_edit;
 mod form_service_edit;
+mod host;
 mod hosts;
 mod i18n;
 mod icon_picker;
 mod icons;
 mod netinfo;
-mod popped;
+
 mod procs;
 mod settings_view;
 mod sidebar;

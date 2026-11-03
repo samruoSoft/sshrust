@@ -70,9 +70,14 @@ hundred MB.
 - **Session management**: server tree (groups / drag & drop / context-menu CRUD / inline
   rename), password or private-key auth (key content pass-through + alias management);
   SQLite persistence
-- **Terminal**: multi-tab sessions, pop out / merge back tabs into standalone windows,
-  collapsible three-pane layout, compact title bar; connecting tabs show a live
-  per-stage log (resolve → handshake → auth → PTY) and stay identified by alias
+- **Terminal**: multi-tab sessions, collapsible three-pane layout, compact title bar;
+  connecting tabs show a live per-stage log (resolve → handshake → auth → PTY)
+  and stay identified by alias
+- **Connection windows**: give any connection its own window (pop a tab out, or
+  right-click a server → "Connect in New Window") — not just the terminal: the
+  directory/SFTP transfers, system info and process panels travel with the window,
+  just like the main window; hosts move freely between window and main window
+  (session intact, panel state preserved) and window geometry is remembered
 - **P2P connections**: reach machines behind NAT/firewall via iroh (relay rendezvous +
   QUIC hole punching, end-to-end encrypted); live path indicator (direct / relay / mixed)
   with measured round-trip latency, both endpoints' public IP & ISP, and automatic

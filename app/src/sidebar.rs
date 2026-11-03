@@ -27,7 +27,7 @@ use gpui::{
 use sshrust_core::{AuthMethod, ConnectParams};
 
 use crate::db::{Db, NewNode, NodeKind, ServerData, TreeNode, TreeScope, ROOT_COMMANDS, ROOT_SERVERS};
-use crate::app_ui::TabKind;
+use crate::host::TabKind;
 use crate::hosts::StoredAuth;
 use crate::icons;
 use crate::theme::Palette;
@@ -96,6 +96,8 @@ enum MenuAction {
     /// 运行到控制台。
     RunCommand(i64),
     Connect(i64),
+    /// 在独立连接窗中连接（不经主窗 tab）。
+    ConnectWindow(i64),
     EditServer(i64),
     Delete(i64),
     OpenDataDir,
@@ -301,13 +303,23 @@ impl crate::app_ui::AppUi {
             MenuAction::EditFolder(id) => self.edit_folder(id, cx),
             MenuAction::RunCommand(id) => self.run_command_node(id, cx),
             MenuAction::Connect(id) => self.connect_node(id, cx),
+            MenuAction::ConnectWindow(id) => self.connect_node_in_window(id, cx),
             MenuAction::PopTab(id) => self.pop_out_tab(id, window, cx),
             MenuAction::EditServer(id) => self.edit_server(id, cx),
             MenuAction::Delete(id) => self.delete_node(id, window, cx),
             MenuAction::OpenDataDir => open_data_dir(),
             // 目录树传输入口（会话取激活 Live tab；无会话时入队即报错显示在传输行）。
-            MenuAction::DirDownload(path) => self.start_download(&path, cx),
-            MenuAction::DirUpload(dir) => self.start_upload(&dir, cx),
+            MenuAction::DirDownload(path) => {
+                // 下载/上传作用于当前激活宿主（目录页的数据源）。
+                if let Some(h) = self.active_host(cx) {
+                    h.update(cx, |h, cx| h.start_download(&path, cx));
+                }
+            }
+            MenuAction::DirUpload(dir) => {
+                if let Some(h) = self.active_host(cx) {
+                    h.update(cx, |h, cx| h.start_upload(&dir, cx));
+                }
+            }
         }
         cx.notify();
     }
@@ -336,7 +348,7 @@ impl crate::app_ui::AppUi {
             TreeEvent::ContextMenu { id, position } => {
                 // 专用命令组哨兵 → 当前连接服务器的命令树根；未连接为空态组。
                 let target = match id {
-                    Some(KIT_GROUP_SERVER_CMDS) => match self.active_server_node() {
+                    Some(KIT_GROUP_SERVER_CMDS) => match self.active_server_node(cx) {
                         Some((sid, _)) => MenuTarget::GroupServerCommands(sid),
                         None => MenuTarget::GroupServerCommandsIdle,
                     },
@@ -349,7 +361,7 @@ impl crate::app_ui::AppUi {
                     KIT_GROUP_SERVERS => ROOT_SERVERS,
                     KIT_GROUP_COMMANDS => ROOT_COMMANDS,
                     // 专用命令组 = 当前服务器的命令树根。
-                    KIT_GROUP_SERVER_CMDS => match self.active_server_node() {
+                    KIT_GROUP_SERVER_CMDS => match self.active_server_node(cx) {
                         Some((sid, _)) => sid,
                         None => return,
                     },
@@ -556,6 +568,27 @@ impl crate::app_ui::AppUi {
             Some(params) => self.open_connecting_tab(title, params, Some(icon), cx),
             None => {
                 // 缺口令/密钥：打开表单窗口补齐（编辑态，保存即更新该节点）。
+                let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
+                let load = Some((id, node_name, data, node.icon.clone()));
+                self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
+            }
+        }
+    }
+
+    /// 「在独立窗口中连接」：节点解析与 connect_node 相同，入口改走连接窗。
+    pub(crate) fn connect_node_in_window(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(node) = self.db.node(id) else { return };
+        let NodeKind::Server(data) = node.kind.clone() else { return };
+        let node_name = node.name.clone();
+        let title = if node_name.trim().is_empty() { data.host.clone() } else { node_name.clone() };
+        let icon = if node.icon.is_empty() {
+            crate::icons::icon_for_name(&node_name, "server")
+        } else {
+            node.icon.clone()
+        };
+        match server_params(&self.db, &data) {
+            Some(params) => self.open_connecting_window(title, params, Some(icon), cx),
+            None => {
                 let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
                 let load = Some((id, node_name, data, node.icon.clone()));
                 self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
@@ -868,7 +901,7 @@ impl crate::app_ui::AppUi {
 
     pub(crate) fn render_menu_overlay(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
-        let entries = self.menu_entries(&menu.target);
+        let entries = self.menu_entries(&menu.target, cx);
         // 带色块预览的配色菜单加宽：长名 + 预览条并排不挤压。
         let has_preview = entries
             .iter()
@@ -886,7 +919,7 @@ impl crate::app_ui::AppUi {
         )
     }
 
-    fn menu_entries(&self, target: &MenuTarget) -> Vec<MenuEntry<MenuAction>> {
+    fn menu_entries(&self, target: &MenuTarget, cx: &gpui::App) -> Vec<MenuEntry<MenuAction>> {
         // 带图标（svg 资源路径 = icons::asset_path）
         let ic = crate::icons::asset_path;
         let loc = self.loc;
@@ -923,10 +956,9 @@ impl crate::app_ui::AppUi {
                 MenuAction::OpenDataDir,
             )],
             MenuTarget::Tab(id) => {
-                let live = self
-                    .tabs
-                    .iter()
-                    .any(|t| t.id == *id && matches!(t.kind, TabKind::Live { .. }));
+                let live = self.tabs.iter().any(|h| {
+                    h.read(cx).id == *id && matches!(h.read(cx).kind, TabKind::Live { .. })
+                });
                 if live {
                     vec![iitem("external-link", tr(crate::i18n::Tr::MenuPopTab), MenuAction::PopTab(*id))]
                 } else {
@@ -940,6 +972,7 @@ impl crate::app_ui::AppUi {
             MenuTarget::Node(id) => match self.db.node(*id).map(|n| (&n.kind, n.id)) {
                 Some((NodeKind::Server(_), nid)) => vec![
                     iitem("play", tr(crate::i18n::Tr::MenuConnect), MenuAction::Connect(nid)),
+                    iitem("external-link", tr(crate::i18n::Tr::MenuConnectWindow), MenuAction::ConnectWindow(nid)),
                     iitem("pencil", tr(crate::i18n::Tr::MenuEdit), MenuAction::EditServer(nid)),
                     sep,
                     idanger("trash-2", tr(crate::i18n::Tr::Delete), MenuAction::Delete(nid)),

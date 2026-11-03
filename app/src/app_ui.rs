@@ -14,19 +14,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui::{
-    actions, px, rgb, AnyElement, AppContext, Bounds, ClickEvent, Context, CursorStyle,
+    actions, px, rgb, AnyElement, App, AppContext, Bounds, ClickEvent, Context, CursorStyle,
     Entity, IntoElement, MouseButton, MouseDownEvent, ParentElement, Render, SharedString,
-    Styled, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, prelude::*,
+    Styled, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    prelude::*,
 };
 
 use gpui_terminal::{TerminalConfig, TerminalView};
 
-use sshrust_core::session::open_session_traced;
-use sshrust_core::{
-    mock, AuthMethod, ConnectParams, ConnectStep, Session, SessionEvent, Transport,
-};
+use sshrust_core::{mock, AuthMethod, ConnectParams, Transport};
 
 use crate::db::{CommandData, Db, NewNode, NodeKind, ROOT_SERVERS, ServerData};
+use crate::host::{HostEvent, Interest, SessionHost, TabKind};
 use crate::icons;
 use ui_kit::pro::scroll_area::{self, ScrollArea};
 use crate::sidebar::{build_forest, SelectKey, KIT_GROUP_COMMANDS, KIT_GROUP_SERVERS, KIT_GROUP_SERVER_CMDS};
@@ -78,44 +77,10 @@ pub(crate) enum RightPage {
     Sessions,
 }
 
-pub enum TabKind {
-    Connecting { params: ConnectParams },
-    Live {
-        term: Entity<TerminalView>,
-        session: Session,
-        opened_at: Instant,
-    },
-    Failed { params: ConnectParams, error: String },
-}
-
-pub struct Tab {
-    pub id: u64,
-    pub title: String,
-    /// 服务器图标名（与侧栏节点一致）；None = 回退状态圆点。
-    pub icon: Option<String>,
-    pub kind: TabKind,
-}
-
-impl Tab {
-    fn state_dot(&self, pal: &theme::Palette) -> u32 {
-        match &self.kind {
-            TabKind::Connecting { .. } => pal.warn,
-            TabKind::Live { .. } => pal.ok,
-            TabKind::Failed { .. } => pal.error,
-        }
-    }
-
-    fn state_text(&self, pal: &theme::Palette, loc: crate::i18n::Locale) -> (u32, &'static str) {
-        match &self.kind {
-            TabKind::Connecting { .. } => (pal.warn, crate::i18n::tl(loc, crate::i18n::Tr::TabConnecting)),
-            TabKind::Live { .. } => (pal.ok, crate::i18n::tl(loc, crate::i18n::Tr::TabConnected)),
-            TabKind::Failed { .. } => (pal.error, crate::i18n::tl(loc, crate::i18n::Tr::TabDisconnected)),
-        }
-    }
-}
-
 pub struct AppUi {
-    pub(crate) tabs: Vec<Tab>,
+    /// 连接宿主（每 tab 一个 Entity；弹出成独立窗口时移出本表——同一时刻
+    /// 一个宿主只被一个窗口渲染，见 host.rs 模块注释）。
+    pub(crate) tabs: Vec<Entity<SessionHost>>,
     pub(crate) active_id: u64,
     next_tab_id: u64,
     /// tab 最近使用序（最新在前）：关闭激活 tab 时回跳到最近使用的剩余 tab。
@@ -127,8 +92,11 @@ pub struct AppUi {
     /// 上次已滚入视野的激活 tab id：只在变化时定位（否则每帧重绘都会把
     /// 用户手动滚开的位置拽回激活 tab——状态面板 1s 心跳就会触发）。
     tab_scroll_focus: u64,
-    /// 已弹出为独立窗口的 tab（登记窗口句柄/实体/连接参数；关窗时收回）。
-    popped: HashMap<u64, crate::popped::PoppedWin>,
+    /// 已弹出为独立窗口的宿主（登记窗口句柄/实体/连接参数；关窗时收回）。
+    popped: HashMap<u64, crate::conn_window::ConnWin>,
+    /// 本窗承载的宿主链接（数据变化重绘 + 宿主事件处理）；宿主进出 tabs
+    /// 时增删，Subscription drop 即退订。
+    host_links: HashMap<u64, HostLink>,
 
     /// 侧栏树 + 界面状态持久化（SQLite）。
     pub(crate) db: Db,
@@ -144,42 +112,16 @@ pub struct AppUi {
     pub(crate) menu: Option<crate::sidebar::ContextMenu>,
     /// 终端滚动状态（虚拟滚动模式；同屏只显示一个终端）。
     pub(crate) term_scroll_state: Entity<scroll_area::ScrollAreaState>,
-    /// 右侧目录面板：每个已连接 tab 一份当前目录状态（cwd + 清单缓存）。
-    pub(crate) dir_data: HashMap<u64, crate::dir_panel::DirTree>,
-    /// 目录面板树组件（kit Tree；展开懒加载/滚动内聚）。
-    pub(crate) dir_tree: Entity<TreeState>,
-    /// 目录树 id → (路径, 是否目录) 映射（展开懒加载/右键菜单定位用，随 refresh_dir_tree 重建）。
-    pub(crate) dir_paths: HashMap<usize, (String, bool)>,
-    /// 目录页传输区：每个 tab 一份传输任务列表（SFTP 上传/下载）。
-    pub(crate) transfer_data: HashMap<u64, Vec<crate::transfer::TransferItem>>,
-    /// 传输区列表滚动状态（真实滚动模式）。
-    pub(crate) transfer_scroll: Entity<scroll_area::ScrollAreaState>,
-    /// 上传覆盖确认模态（目标目录已有同名文件）。
+    /// 会话状态页滚动状态（真实滚动模式）。
+    pub(crate) sessions_scroll: Entity<scroll_area::ScrollAreaState>,
+    /// 上传覆盖确认模态（目标目录已有同名文件；壳持有，确认后回宿主入队）。
     pub(crate) confirm_overwrite: Option<crate::transfer::ConfirmOverwrite>,
-    /// 连接过程日志（按 tab）：(距发起连接的毫秒, 阶段)。失败页/连接中页展示。
-    pub(crate) connect_log: HashMap<u64, Vec<(u32, ConnectStep)>>,
-    /// P2P 会话网络情况（按 tab；iroh 连接成功后由 netinfo::probe 填充）。
-    pub(crate) net_data: HashMap<u64, crate::netinfo::NetInfo>,
-    /// 系统信息面板：每个已连接 tab 一份（探针差分 + 历史）。
-    pub(crate) sys_data: HashMap<u64, crate::sysinfo::SysInfo>,
-    /// 系统信息页滚动状态（真实滚动模式）。
-    pub(crate) sys_scroll: Entity<scroll_area::ScrollAreaState>,
-    /// 进程面板：每个已连接 tab 一份（双拍差分 + 排序视图 + 选中详情）。
-    pub(crate) proc_data: HashMap<u64, crate::procs::ProcState>,
-    /// 进程页滚动条状态（虚拟滚动模式；偏移由 procs_scroll_y 自管）。
-    pub(crate) procs_scroll: Entity<scroll_area::ScrollAreaState>,
-    /// 进程页虚拟滚动偏移（px，0=内容顶部；渲染期换算可视行窗口）。
-    pub(crate) procs_scroll_y: f32,
     /// 进程页详情区高度（分割线拖拽调整，持久化 procs.detail.h）。
     pub(crate) procs_detail_h: f32,
     /// 进程页分割线拖拽锚点（鼠标 y、起始详情高）。
     pub(crate) procs_split_drag: Arc<Mutex<Option<(f32, f32)>>>,
-    /// 进程页详情区滚动状态（真实滚动模式）。
-    pub(crate) procs_detail_scroll: Entity<scroll_area::ScrollAreaState>,
     /// 外部搜索引擎（进程详情搜索；设置「通用 › 系统」选择，持久化）。
     pub(crate) search_engine: crate::procs::SearchEngine,
-    /// 会话状态页滚动状态（真实滚动模式）。
-    pub(crate) sessions_scroll: Entity<scroll_area::ScrollAreaState>,
     /// 右面板当前页（见 [`RightPage`]）。
     pub(crate) right_page: RightPage,
     /// 目录页传输区高度（分割线拖拽调整，持久化）。
@@ -245,6 +187,16 @@ pub(crate) struct ConfirmDelete {
     pub modal: ui_kit::base::modal::ModalHandle,
     pub id: i64,
     pub name: String,
+}
+
+/// 主窗口对单个宿主的链接（observe = 数据变化重绘；subscribe = 宿主事件）。
+/// 持有 Subscription 保活；随宿主进出 tabs 增删（drop 即退订）。
+pub(crate) struct HostLink {
+    /// Subscription 仅作保活句柄（drop 即退订），不读。
+    #[allow(dead_code)]
+    observe: Subscription,
+    #[allow(dead_code)]
+    events: Subscription,
 }
 
 impl AppUi {
@@ -326,17 +278,12 @@ impl AppUi {
             .unwrap_or(true);
         tree.update(cx, |t, cx| t.set_detail(tree_detail, cx));
 
-        // 终端滚动状态（虚拟滚动模式；同屏只显示一个终端）。
+        // 终端滚动状态（虚拟滚动模式；同屏只显示一个终端；owner 2 避开 1 tree）。
         let term_scroll_state = cx.new(|_| scroll_area::ScrollAreaState::new(2));
-        // 系统信息页滚动（真实滚动模式；owner 避开 1 tree / 2 term）。
-        let sys_scroll = cx.new(|_| scroll_area::ScrollAreaState::new(3));
-        // 文件传输页滚动（真实滚动模式；owner 4）。
+        // 会话状态页滚动（真实滚动模式；owner 4）。
         let sessions_scroll = cx.new(|_| scroll_area::ScrollAreaState::new(4));
-        // 进程页滚动条（虚拟滚动模式；owner 5；偏移在 procs_scroll_y 自管）。
-        let procs_scroll = cx.new(|_| scroll_area::ScrollAreaState::new(5));
-        // 进程页详情区滚动（真实滚动模式；owner 6）。
-        let procs_detail_scroll = cx.new(|_| scroll_area::ScrollAreaState::new(6));
-        let transfer_scroll = cx.new(|_| scroll_area::ScrollAreaState::new(7));
+        cx.observe(&term_scroll_state, |_, _, cx| cx.notify()).detach();
+        cx.observe(&sessions_scroll, |_, _, cx| cx.notify()).detach();
         // 进程页详情区高度（分割线拖拽，持久化）。
         let procs_detail_h = db
             .get_setting(crate::procs::SETTING_PROCS_DETAIL_H)
@@ -347,21 +294,6 @@ impl AppUi {
         let search_engine = crate::procs::SearchEngine::parse(
             &db.get_setting(crate::procs::SETTING_SEARCH_ENGINE).unwrap_or_default(),
         );
-        // 目录面板树（kit Tree；行距较侧栏更紧凑的文件树密度）。
-        let dir_tree = cx.new(|cx| {
-            let mut t = TreeState::new(cx);
-            t.set_metrics(24., 12., cx);
-            t
-        });
-        // 目录树事件：展开未缓存目录 → 懒加载清单。
-        cx.subscribe(&dir_tree, |this, _, ev, cx| this.on_dir_tree_event(ev, cx)).detach();
-        cx.observe(&term_scroll_state, |_, _, cx| cx.notify()).detach();
-        // 真实模式滚轮更新的是 scroll state 自身，观察它驱动本窗重画滚动条。
-        cx.observe(&sys_scroll, |_, _, cx| cx.notify()).detach();
-        cx.observe(&sessions_scroll, |_, _, cx| cx.notify()).detach();
-        cx.observe(&procs_scroll, |_, _, cx| cx.notify()).detach();
-        cx.observe(&procs_detail_scroll, |_, _, cx| cx.notify()).detach();
-        cx.observe(&transfer_scroll, |_, _, cx| cx.notify()).detach();
 
         let this = Self {
             tabs: Vec::new(),
@@ -372,6 +304,7 @@ impl AppUi {
             tab_scroll_max: 0.,
             tab_scroll_focus: 0,
             popped: HashMap::new(),
+            host_links: HashMap::new(),
             db,
             tree,
             selected: None,
@@ -379,24 +312,11 @@ impl AppUi {
             split_drag: Arc::new(Mutex::new(None)),
             menu: None,
             term_scroll_state,
-            dir_data: HashMap::new(),
-            transfer_data: HashMap::new(),
-            transfer_scroll,
+            sessions_scroll,
             confirm_overwrite: None,
-            connect_log: HashMap::new(),
-            net_data: HashMap::new(),
-            dir_tree,
-            dir_paths: HashMap::new(),
-            sys_data: HashMap::new(),
-            sys_scroll,
-            proc_data: HashMap::new(),
-            procs_scroll,
-            procs_scroll_y: 0.,
             procs_detail_h,
             procs_split_drag: Arc::new(Mutex::new(None)),
-            procs_detail_scroll,
             search_engine,
-            sessions_scroll,
             right_page: RightPage::SysInfo,
             dir_transfer_h,
             dir_split_drag: Arc::new(Mutex::new(None)),
@@ -441,12 +361,15 @@ impl AppUi {
         // 主题系列翻转同样改变有效不透明度（亮色系保可读档）：刷新表面 alpha
         // 与已连接终端的背景 alpha（TermPalette 的 alpha 经 refresh_term_theme 推入）。
         // 树组件是独立 Entity、渲染用的是缓存注入的 kit Theme，切主题必须
-        // 重建推新——否则侧栏/目录树文字停留在旧系列（亮色系下仍是黑系的浅色字）。
+        // 重建推新——否则侧栏/宿主目录树文字停留在旧系列（亮色系下仍是黑系的
+        // 浅色字）。宿主目录树随宿主走，逐个重建。
         cx.observe_global::<theme::ThemeGlobal>(|this, cx| {
             this.bg_params = theme::surface_fx(cx);
             this.refresh_term_theme(cx);
             this.refresh_tree(cx);
-            this.refresh_dir_tree(cx);
+            for h in this.tabs.clone() {
+                h.update(cx, |h, cx| h.refresh_dir_tree(cx));
+            }
             cx.notify();
         })
         .detach();
@@ -458,23 +381,117 @@ impl AppUi {
             // 原生菜单栏文案随语言即时重建（set_menus 幂等重建 NSMenu）。
             cx.set_menus(app_menus(this.loc));
             this.refresh_tree(cx);
-            this.refresh_dir_tree(cx);
             cx.notify();
         })
         .detach();
         let mut ui = this;
         ui.refresh_tree(cx);
-        ui.refresh_dir_tree(cx);
-        // 状态面板的 1s 刷新（打开时才有意义，代价可忽略）。
+        // 会话状态页的 1s 刷新（面板数据驱动的重绘由各宿主自己的 ticker 负责）。
         ui.spawn_status_ticker(cx);
         ui
     }
 
+    // ---------- 宿主查询/链接（壳 ↔ 宿主桥） ----------
+
+    /// 当前激活宿主（克隆句柄；无 tab = None）。
+    pub(crate) fn active_host(&self, cx: &App) -> Option<Entity<SessionHost>> {
+        self.tabs.iter().find(|h| h.read(cx).id == self.active_id).cloned()
+    }
+
+    /// 按 id 找宿主（tabs → 弹出窗登记，覆盖确认回执等跨位置查找）。
+    pub(crate) fn host_by_id(&self, cx: &App, id: u64) -> Option<Entity<SessionHost>> {
+        if let Some(h) = self.tabs.iter().find(|h| h.read(cx).id == id) {
+            return Some(h.clone());
+        }
+        self.popped.get(&id).map(|pw| pw.host.clone())
+    }
+
+    /// 宿主进入本窗 tabs 时挂链接（数据变化重绘 + 宿主事件）；重复调用幂等。
+    fn link_host(&mut self, host: &Entity<SessionHost>, cx: &mut Context<Self>) {
+        let id = host.read(cx).id;
+        if self.host_links.contains_key(&id) {
+            return;
+        }
+        let observe = cx.observe(host, |_, _, cx| cx.notify());
+        let events =
+            cx.subscribe(host, |this, host, ev: &HostEvent, cx| this.on_host_event(host, ev, cx));
+        self.host_links.insert(id, HostLink { observe, events });
+    }
+
+    /// 宿主离开本窗 tabs（弹出/关闭）时摘链接。
+    fn unlink_host(&mut self, id: u64) {
+        self.host_links.remove(&id);
+    }
+
+    /// 宿主事件处理（菜单浮层/覆盖确认/浮条/断开收尾——壳的职责）。
+    /// 壳位事件（DirMenu/ConfirmOverwrite/Notice）只在宿主位于本窗 tabs 时处理
+    /// （弹出窗的宿主由其窗口自己照看；阶段 2 连接窗订阅同一事件流）；
+    /// Closed 无论宿主在哪都要处理。
+    fn on_host_event(&mut self, host: Entity<SessionHost>, ev: &HostEvent, cx: &mut Context<Self>) {
+        let host_id = host.read(cx).id;
+        let in_tabs = self.tabs.iter().any(|h| h.read(cx).id == host_id);
+        match ev {
+            HostEvent::DirMenu { id, position } if in_tabs => {
+                // 树节点 → 远端路径：文件=下载入口，目录/空白=上传到该目录。
+                let target = match id.and_then(|id| host.read(cx).dir_paths.get(&id).cloned()) {
+                    Some((path, true)) => crate::sidebar::MenuTarget::DirDir(path),
+                    Some((path, false)) => crate::sidebar::MenuTarget::DirFile(path),
+                    None => match host.read(cx).dir.cwd.clone() {
+                        Some(cwd) => crate::sidebar::MenuTarget::DirBlank(cwd),
+                        None => return,
+                    },
+                };
+                self.open_menu(target, *position, cx);
+            }
+            HostEvent::ConfirmOverwrite { files, remote_dir, conflicts } if in_tabs => {
+                self.confirm_overwrite = Some(crate::transfer::ConfirmOverwrite {
+                    modal: ui_kit::base::modal::ModalHandle::new(cx),
+                    files: files.clone(),
+                    remote_dir: remote_dir.clone(),
+                    conflicts: *conflicts,
+                    host_id,
+                });
+                cx.notify();
+            }
+            HostEvent::Notice(msg) if in_tabs => {
+                self.show_notice(msg.clone(), cx);
+            }
+            HostEvent::Closed { reason } => {
+                // 宿主已转 Failed：主窗刷新侧栏圆点/专用命令组；若宿主在弹出
+                // 窗口中，记录原因并关其窗（on_window_closed 随即收回成 Failed tab）。
+                self.refresh_tree(cx);
+                if let Some(pw) = self.popped.get(&host_id).cloned() {
+                    let _ = pw.entity.update(cx, |s, _| s.closed = Some(reason.clone()));
+                    let _ = pw.window.update(cx, |_, window, _| window.remove_window());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 当前主窗面板状态 → 激活宿主的 interest（探针零流量闸门）。
+    fn interest_now(&self) -> Interest {
+        Interest {
+            dir: self.right_open && self.right_page == RightPage::Dir,
+            sys: self.right_open && self.right_page == RightPage::SysInfo,
+            procs: self.right_open && self.right_page == RightPage::Processes,
+        }
+    }
+
+    /// 把当前面板状态推给激活宿主（切 tab / 面板开合 / 换页时调用）。
+    fn sync_interest(&mut self, cx: &mut Context<Self>) {
+        let i = self.interest_now();
+        if let Some(h) = self.active_host(cx) {
+            h.update(cx, |h, cx| h.set_interest(i, cx));
+        }
+    }
+
     /// 当前激活 Live tab 对应的 db 服务器节点（专用命令组的数据源）。
     /// 表单直连/mock 等未落库的主机返回 None（专用组不显示）。
-    pub(crate) fn active_server_node(&self) -> Option<(i64, String)> {
-        let tab = self.tabs.iter().find(|t| t.id == self.active_id)?;
-        let TabKind::Live { session, .. } = &tab.kind else { return None };
+    pub(crate) fn active_server_node(&self, cx: &App) -> Option<(i64, String)> {
+        let host = self.active_host(cx)?;
+        let h = host.read(cx);
+        let TabKind::Live { session, .. } = &h.kind else { return None };
         let node = self.db.server_by_addr(&session.params.host, session.params.port)?;
         let title = if node.name.trim().is_empty() {
             match &node.kind {
@@ -489,11 +506,11 @@ impl AppUi {
 
     /// 由 db + 连接态重建树数据并推入组件（任何节点/在线态变更后调用）。
     pub(crate) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
-        let server_cmds = self.active_server_node();
+        let server_cmds = self.active_server_node(cx);
         let forest = build_forest(
             &self.db,
             &self.theme(),
-            &|h, p| self.host_is_live(h, p),
+            &|h, p| self.host_is_live(cx, h, p),
             self.loc,
             server_cmds.clone(),
         );
@@ -868,30 +885,36 @@ impl AppUi {
         }
         use std::io::Write as _;
         // 目标终端三级回退：激活 Live → 主窗口首个 Live → 弹出窗口首个 Live。
-        let mut target = self.tabs.iter().position(|t| {
-            t.id == self.active_id && matches!(t.kind, TabKind::Live { .. })
-        });
+        let live = |h: &Entity<SessionHost>, cx: &App| {
+            matches!(h.read(cx).kind, TabKind::Live { .. }).then(|| h.clone())
+        };
+        let mut target = self
+            .tabs
+            .iter()
+            .find(|h| h.read(cx).id == self.active_id)
+            .and_then(|h| live(h, cx));
         if target.is_none() {
-            target = self.tabs.iter().position(|t| matches!(t.kind, TabKind::Live { .. }));
+            target = self.tabs.iter().find_map(|h| live(h, cx));
         }
-        if let Some(idx) = target {
-            let tab = &self.tabs[idx];
-            let TabKind::Live { session, .. } = &tab.kind else { unreachable!() };
+        if let Some(host) = target {
+            let session = match &host.read(cx).kind {
+                TabKind::Live { session, .. } => session.clone(),
+                _ => unreachable!(),
+            };
             let _ = session.writer().write_all(format!("{cmd}\n").as_bytes());
             // 切到该 tab（用户视角 = 命令落在正看着的终端里）。
-            self.active_id = tab.id;
+            self.active_id = host.read(cx).id;
+            self.sync_interest(cx);
             self.refresh_tree(cx);
             cx.notify();
             return;
         }
         // 弹出独立窗口的终端：取第一个仍在线的，前置其窗口后写入。
         for pw in self.popped.values() {
-            if let Some(tab) = pw.entity.read(cx).tab.as_ref() {
-                if let TabKind::Live { session, .. } = &tab.kind {
-                    let _ = session.writer().write_all(format!("{cmd}\n").as_bytes());
-                    let _ = pw.window.update(cx, |_, window, _| window.activate_window());
-                    return;
-                }
+            if let TabKind::Live { session, .. } = &pw.host.read(cx).kind {
+                let _ = session.writer().write_all(format!("{cmd}\n").as_bytes());
+                let _ = pw.window.update(cx, |_, window, _| window.activate_window());
+                return;
             }
         }
         let msg = crate::i18n::t(cx, crate::i18n::Tr::NoticeNoConsole).to_string();
@@ -905,32 +928,134 @@ impl AppUi {
         icon: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        // 去重：该主机已有连接中/已连接的 tab 则直接跳转，避免重复开会话
-        if let Some(existing) = self.tabs.iter().find(|t| match &t.kind {
-            TabKind::Live { session, .. } => {
-                session.params.host == params.host && session.params.port == params.port
-            }
-            TabKind::Connecting { params: p } => p.host == params.host && p.port == params.port,
-            _ => false,
-        }) {
-            self.activate_tab(existing.id, cx);
+        // 去重：该主机已有连接中/已连接的会话（主窗 tab 或连接窗）则直接跳转，
+        // 避免重复开会话。
+        if self.activate_existing(&params, cx) {
             return;
         }
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab {
-            id: tab_id,
-            title,
-            icon,
-            kind: TabKind::Connecting { params },
+        let main = cx.entity().downgrade();
+        let host = cx.new(|cx| {
+            SessionHost::new(
+                tab_id,
+                title,
+                icon,
+                TabKind::Connecting { params },
+                main,
+                cx,
+            )
         });
+        self.tabs.push(host.clone());
+        self.link_host(&host, cx);
         self.activate_tab(tab_id, cx);
         self.refresh_tree(cx);
-        self.connect_tab(tab_id, cx);
+        host.update(cx, |h, cx| h.connect(cx));
+    }
+
+    /// 同主机去重：已有连接中/已连接的会话则跳转（主窗 tab 激活 / 连接窗前置），
+    /// 返回 true = 已处理，调用方不再新建。
+    pub(crate) fn activate_existing(&mut self, params: &ConnectParams, cx: &mut Context<Self>) -> bool {
+        let same = |p: &ConnectParams| p.host == params.host && p.port == params.port;
+        // 主窗 tabs：激活对应 tab。
+        if let Some(existing) = self.tabs.iter().find(|h| {
+            let hh = h.read(cx);
+            same(&hh.params())
+                && matches!(hh.kind, TabKind::Live { .. } | TabKind::Connecting { .. })
+        }) {
+            self.activate_tab(existing.read(cx).id, cx);
+            self.refresh_tree(cx);
+            return true;
+        }
+        // 连接窗：前置对应窗口。
+        for pw in self.popped.values() {
+            if same(&pw.params) {
+                let _ = pw.window.update(cx, |_, window, _| window.activate_window());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 「在独立窗口中连接」：建宿主后直接开连接窗（不经主窗 tab；
+    /// Connecting 态在窗内展示，成功即 Live，失败可窗内重试或并回主窗）。
+    pub(crate) fn open_connecting_window(
+        &mut self,
+        title: String,
+        params: ConnectParams,
+        icon: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.activate_existing(&params, cx) {
+            return;
+        }
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let main = cx.entity().downgrade();
+        let host = cx.new(|cx| {
+            SessionHost::new(
+                tab_id,
+                title,
+                icon,
+                TabKind::Connecting { params },
+                main,
+                cx,
+            )
+        });
+        // 事件链接照挂（Closed 收尾由主窗统一照看，见 on_host_event）。
+        self.link_host(&host, cx);
+        self.open_conn_window(host.clone(), cx);
+        host.update(cx, |h, cx| h.connect(cx));
+        self.refresh_tree(cx);
+        cx.notify();
+    }
+
+    /// 打开承载宿主的连接窗并登记（弹出/直连共用；移动语义：宿主不在主窗 tabs）。
+    fn open_conn_window(&mut self, host: Entity<SessionHost>, cx: &mut Context<Self>) {
+        let id = host.read(cx).id;
+        let params = host.read(cx).params();
+        let title: SharedString = host.read(cx).title.clone().into();
+        // 位置记忆：上次连接窗的位置/尺寸（并入主窗时落盘）；无记忆居中默认。
+        let bounds = crate::conn_window::remembered_bounds()
+            .unwrap_or_else(|| Bounds::centered(None, gpui::size(px(1000.), px(640.)), cx));
+        let bg_appearance = theme::bg_fx(cx).window_appearance();
+        let main = cx.entity().downgrade();
+        let entity = cx.new(|cx| {
+            crate::conn_window::ConnectionWindow::new(
+                host.clone(),
+                main,
+                1_000_000 + id as usize,
+                cx,
+            )
+        });
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(gpui::Size {
+                        width: px(560.),
+                        height: px(380.),
+                    }),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    window_background: bg_appearance,
+                    ..Default::default()
+                },
+                |_window, _cx| entity.clone(),
+            )
+            .expect("open connection window");
+        // 开窗建立的模糊视图需要按当前主题系列 tint（幂等，全局枚举）。
+        ui_kit::platform::set_blur_tint(!theme::is_light(cx));
+        self.popped
+            .insert(id, crate::conn_window::ConnWin { window: handle, entity, host, params });
+        cx.notify();
     }
 
     /// 终端配置：Menlo 默认字体 + 终端配色模板（独立于界面主题）+ 本地着色模板 + 四边 4px 内边距。
-    fn terminal_config(&self, cx: &gpui::App) -> TerminalConfig {
+    pub(crate) fn terminal_config(&self, cx: &gpui::App) -> TerminalConfig {
         TerminalConfig {
             font_family: self.term_font_family.clone(),
             font_size: px(self.term_font_size),
@@ -954,19 +1079,17 @@ impl AppUi {
         let style = self.term_style.clone();
         let family = self.term_font_family.clone();
         let size = px(self.term_font_size);
-        // 收集主窗口与弹出独立窗口的全部 Live 终端（弹出窗的终端实体随 tab
+        // 收集主窗口与弹出独立窗口的全部 Live 终端（弹出窗的终端实体随宿主
         // 移动，不推进去的话切主题/透明度时它们保持旧外观）。
         let mut terms: Vec<Entity<TerminalView>> = Vec::new();
-        for tab in &self.tabs {
-            if let TabKind::Live { term, .. } = &tab.kind {
+        for host in &self.tabs {
+            if let TabKind::Live { term, .. } = &host.read(cx).kind {
                 terms.push(term.clone());
             }
         }
         for pw in self.popped.values() {
-            if let Some(tab) = pw.entity.read(cx).tab.as_ref() {
-                if let TabKind::Live { term, .. } = &tab.kind {
-                    terms.push(term.clone());
-                }
+            if let TabKind::Live { term, .. } = &pw.host.read(cx).kind {
+                terms.push(term.clone());
             }
         }
         for term in terms {
@@ -1055,156 +1178,27 @@ impl AppUi {
         }
         cx.set_global(theme::ThemeGlobal(self.theme_idx));
         self.refresh_tree(cx);
-        self.refresh_dir_tree(cx);
         cx.notify();
     }
 
-    /// 后台执行连接；成功将 tab 置为 Live，失败置为 Failed。订阅关闭事件。
-    /// 连接各阶段经 [`ConnectStep`] 实时汇入 `connect_log`（连接中/失败页展示）。
-    fn connect_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else { return };
-        let TabKind::Connecting { params } = &tab.kind else { return };
-        let params = params.clone();
-        let title = tab.title.clone();
-
-        self.connect_log.insert(tab_id, Vec::new());
-        cx.spawn(async move |this: WeakEntity<AppUi>, cx: &mut gpui::AsyncApp| {
-            let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<ConnectStep>();
-            let started = std::time::Instant::now();
-            // cx 以参数传入（闭包不持有借用），后续 this.update 不与之冲突。
-            let record = |step: ConnectStep, cx: &mut gpui::AsyncApp| {
-                let ms = started.elapsed().as_millis() as u32;
-                let _ = this.update(cx, |ui: &mut AppUi, cx: &mut Context<AppUi>| {
-                    ui.connect_log.entry(tab_id).or_default().push((ms, step));
-                    cx.notify();
-                });
-            };
-            let mut task = super::RUNTIME
-                .get()
-                .expect("tokio runtime")
-                .spawn(open_session_traced(params.clone(), Some(step_tx)));
-            // 进度事件与连接结果并发汇流：步骤实时落日志，通道关闭即收尾。
-            let result = loop {
-                tokio::select! {
-                    step = step_rx.recv() => match step {
-                        Some(step) => record(step, cx),
-                        None => break task.await.expect("join open_session"),
-                    },
-                    res = &mut task => break res.expect("join open_session"),
-                }
-            };
-            while let Ok(step) = step_rx.try_recv() {
-                record(step, cx);
-            }
-
-            let _ = this.update(cx, |ui: &mut AppUi, cx: &mut Context<AppUi>| {
-                let config = ui.terminal_config(cx);
-                let Some(tab) = ui.tabs.iter_mut().find(|t| t.id == tab_id) else {
-                    // tab 已被用户关闭：立即释放会话。
-                    if let Ok(opened) = result {
-                        opened.session.close();
-                    }
-                    return;
-                };
-                match result {
-                    Ok(opened) => {
-                        let session = opened.session;
-                        let writer = session.writer();
-                        let reader = opened.reader;
-                        let stats = session.stats.clone();
-
-                        let resize_session = session.clone();
-                        // cwd 跟随（OSC 7 / 提示符识别，fork 侧双来源）→ 目录面板；
-                        // 回调经弱引用回宿主，弹出窗口里的终端同样生效。
-                        let cwd_app = cx.entity().downgrade();
-                        let cwd_tab = tab_id;
-                        let term = cx.new(|cx| {
-                            TerminalView::new(writer, reader, config, cx)
-                                .with_resize_callback(move |cols, rows| {
-                                    resize_session.resize(cols as u16, rows as u16)
-                                })
-                                .with_cwd_callback(move |cx, path| {
-                                    let _ = cwd_app.update(cx, |ui, cx| {
-                                        ui.on_terminal_cwd(cwd_tab, path, cx)
-                                    });
-                                })
-                        });
-
-                        // 会话关闭 → tab 转 Failed。
-                        let mut events = opened.events;
-                        cx.spawn(async move |this2: WeakEntity<AppUi>, cx2: &mut gpui::AsyncApp| {
-                            while let Some(ev) = events.recv().await {
-                                if matches!(ev, SessionEvent::Closed { .. }) {
-                                    let _ = this2.update(cx2, |ui, cx| {
-                                        ui.mark_tab_closed(tab_id, crate::i18n::t(cx, crate::i18n::Tr::ReasonConnClosed), cx);
-                                    });
-                                    break;
-                                }
-                            }
-                        })
-                        .detach();
-
-                        // P2P 网络探测材料先取好（tab 借用在后续 ui.* 调用前结束）。
-                        let probe_args = match params.transport.clone() {
-                            Transport::Iroh { relay, token } => {
-                                Some((params.host.clone(), relay, token, session.clone()))
-                            }
-                            Transport::Tcp => None,
-                        };
-                        tab.kind = TabKind::Live {
-                            term,
-                            session,
-                            opened_at: Instant::now(),
-                        };
-                        // 目录面板：登记会话状态；初始 pwd/清单只在目录页可见时
-                        // 取（零流量原则），隐藏时回页由 maybe_fetch_dir 补。
-                        ui.ensure_dir_data(tab_id, &params);
-                        ui.maybe_fetch_dir(cx);
-                        let _ = stats;
-                        let _ = title;
-                        // 连接成功即收掉过程日志；P2P 会话另起网络探测（链路/双端出口）。
-                        // 先登记空条目：probe 只更新已存在条目，tab 关闭清条目即探测自停。
-                        ui.connect_log.remove(&tab_id);
-                        if let Some((node, relay, token, probe_session)) = probe_args {
-                            ui.net_data.entry(tab_id).or_default();
-                            cx.spawn(async move |this3, cx3| {
-                                crate::netinfo::probe(
-                                    tab_id, node, relay, token, probe_session, this3, cx3,
-                                )
-                                .await;
-                            })
-                            .detach();
-                        }
-                    }
-                    Err(e) => {
-                        // 失败保留过程日志（失败页展示，便于定位卡在哪个阶段）。
-                        tab.kind = TabKind::Failed { params, error: e.to_string() };
-                    }
-                }
-                ui.refresh_dir_tree(cx);
-                // 连接态变化：服务器行圆点与专用命令组随之更新。
-                ui.refresh_tree(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// 把 Live tab 弹出为独立窗口（移动语义：主窗口 tab 移除，关窗时送回）。
+    /// 把 Live 宿主弹出为独立连接窗（移动语义：主窗口 tab 移除，关窗时送回）。
     pub(crate) fn pop_out_tab(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
-        if !matches!(self.tabs[idx].kind, TabKind::Live { .. }) {
+        let Some(idx) = self.tabs.iter().position(|h| h.read(cx).id == id) else { return };
+        if !matches!(self.tabs[idx].read(cx).kind, TabKind::Live { .. }) {
             return;
         }
-        let tab = self.tabs.remove(idx);
+        let host = self.tabs.remove(idx);
+        // 离开本窗：清 interest（面板数据面探针停发，零流量）。事件链接保留
+        //（断开收尾仍需主窗照看：Closed → 关连接窗 → on_window_closed 收回）。
+        host.update(cx, |h, cx| h.set_interest(Interest::default(), cx));
         if self.active_id == id {
             // 弹出的是激活 tab：回最近使用的剩余 tab（无记录回第一个）。
             let next = self
                 .tab_mru
                 .iter()
-                .find(|&&x| x != id && self.tabs.iter().any(|t| t.id == x))
+                .find(|&&x| x != id && self.tabs.iter().any(|h| h.read(cx).id == x))
                 .copied()
-                .or_else(|| self.tabs.first().map(|t| t.id));
+                .or_else(|| self.tabs.first().map(|h| h.read(cx).id));
             if let Some(n) = next {
                 self.activate_tab(n, cx);
             } else {
@@ -1212,75 +1206,39 @@ impl AppUi {
             }
         }
         self.tab_mru.retain(|&x| x != id);
-        let tab_id = tab.id;
-        let params = match &tab.kind {
-            TabKind::Live { session, .. } => session.params.clone(),
-            _ => unreachable!("上面已过滤"),
-        };
-        let title: SharedString = tab.title.clone().into();
-        let bounds = Bounds::centered(None, gpui::size(px(920.), px(600.)), cx);
-        let bg_appearance = theme::bg_fx(cx).window_appearance();
-        let main = cx.entity().downgrade();
-        // 滚动条 owner 避开主窗口的 1（tree）/2（term）。
-        let entity = cx.new(|cx| {
-            crate::popped::TerminalStandalone::new(tab, main, 100 + tab_id as usize, cx)
-        });
-        let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(gpui::Size {
-                        width: px(480.),
-                        height: px(320.),
-                    }),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(title),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    }),
-                    window_background: bg_appearance,
-                    ..Default::default()
-                },
-                |_window, _cx| entity.clone(),
-            )
-            .expect("open pop-out window");
-        // 开窗建立的模糊视图需要按当前主题系列 tint（幂等，全局枚举）。
-        ui_kit::platform::set_blur_tint(!theme::is_light(cx));
-        self.popped.insert(
-            tab_id,
-            crate::popped::PoppedWin { window: handle, entity, params },
-        );
+        self.open_conn_window(host, cx);
         self.refresh_tree(cx);
-        self.maybe_fetch_dir(cx);
-        cx.notify();
     }
 
-    /// 独立窗口的 tab 送回主窗口（并入主窗口 / 关窗回调统一入口）。
-    pub(crate) fn reaccept_tab(
+    /// 独立窗口的宿主送回主窗口（并入主窗口 / 关窗回调统一入口）。
+    /// `closed` = 会话已断开的转 Failed 材料（原因文案）。
+    pub(crate) fn reaccept_host(
         &mut self,
-        mut tab: Tab,
-        closed: Option<(ConnectParams, String)>,
+        host: Entity<SessionHost>,
+        closed: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let id = tab.id;
-        if let Some((params, error)) = closed {
-            tab.kind = TabKind::Failed { params, error };
-        }
-        // 送回的会话仍在线则补登记目录数据；弹出期间 cwd 可能已变（OSC 7 持续
-        // 上报）而清单从未取过——目录页可见时由 maybe_fetch_dir 补取并重建树。
-        if let TabKind::Live { session, .. } = &tab.kind {
-            let p = session.params.clone();
-            self.ensure_dir_data(id, &p);
+        let id = host.read(cx).id;
+        if let Some(reason) = closed {
+            host.update(cx, |h, cx| {
+                // 仅 Live 才需要转 Failed（断开事件可能已自行转好）。
+                if matches!(h.kind, TabKind::Live { .. }) {
+                    let params = h.params();
+                    h.kind = TabKind::Failed { params, error: reason };
+                }
+                cx.notify();
+            });
         }
         self.popped.remove(&id);
-        self.tabs.push(tab);
+        self.tabs.push(host.clone());
+        self.link_host(&host, cx);
         self.active_id = id;
         self.refresh_tree(cx);
-        self.maybe_fetch_dir(cx);
+        self.sync_interest(cx);
         cx.notify();
     }
 
-    /// 独立窗口被关闭（红绿灯等）后收回其中的 tab。
+    /// 独立窗口被关闭（红绿灯等）后收回其中的宿主。
     /// 由 main 的 on_window_closed 回调驱动；merge_back 路径已先摘除登记，不会重复。
     pub(crate) fn reattach_dead_windows(&mut self, cx: &mut Context<Self>) {
         let dead: Vec<u64> = self
@@ -1291,36 +1249,12 @@ impl AppUi {
             .collect();
         for id in dead {
             if let Some(pw) = self.popped.remove(&id) {
-                let (tab, closed) = pw.entity.update(cx, |s, _| (s.tab.take(), s.closed.take()));
-                if let Some(tab) = tab {
-                    self.reaccept_tab(tab, closed, cx);
+                let (host, closed) =
+                    pw.entity.update(cx, |s, _| (s.host.take(), s.closed.take()));
+                if let Some(host) = host {
+                    self.reaccept_host(host, closed, cx);
                 }
             }
-        }
-    }
-
-    fn mark_tab_closed(&mut self, tab_id: u64, reason: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            match &tab.kind {
-                TabKind::Live { session, .. } => {
-                    let params = session.params.clone();
-                    tab.kind = TabKind::Failed { params, error: reason.to_string() };
-                    self.refresh_tree(cx);
-                    self.refresh_dir_tree(cx);
-                    cx.notify();
-                }
-                _ => {}
-            }
-            return;
-        }
-        // 弹出窗口中的会话断开：记录原因并关窗，on_window_closed 回调随即转 Failed 收回。
-        if let Some(pw) = self.popped.get(&tab_id).cloned() {
-            if let Some(params) = pw.entity.read(cx).live_params() {
-                let _ = pw
-                    .entity
-                    .update(cx, |s, _| s.closed = Some((params, reason.to_string())));
-            }
-            let _ = pw.window.update(cx, |_, window, _| window.remove_window());
         }
     }
 
@@ -1329,21 +1263,12 @@ impl AppUi {
     }
 
     fn close_tab_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
-            if let TabKind::Live { session, .. } = &self.tabs[pos].kind {
-                session.close();
-            }
-            self.tabs.remove(pos);
-            // 目录/系统信息/传输数据随会话释放（tab id 不复用，直接删）。
-            self.dir_data.remove(&id);
-            self.sys_data.remove(&id);
-            self.connect_log.remove(&id);
-            self.net_data.remove(&id);
-            if let Some(items) = self.transfer_data.remove(&id) {
-                for it in items {
-                    it.ticket.cancel();
-                }
-            }
+        if let Some(pos) = self.tabs.iter().position(|h| h.read(cx).id == id) {
+            // 关会话 + 撤销在途传输；宿主移出 tabs 后随最后句柄释放，
+            // 其探针/轮询任务（弱引用）随之自停。
+            let host = self.tabs.remove(pos);
+            host.update(cx, |h, _| h.shutdown());
+            self.unlink_host(id);
             if self.tabs.is_empty() {
                 // 允许空：中间显示空态提示
                 cx.notify();
@@ -1352,13 +1277,12 @@ impl AppUi {
                 let next = self
                     .tab_mru
                     .iter()
-                    .find(|&&x| x != id && self.tabs.iter().any(|t| t.id == x))
+                    .find(|&&x| x != id && self.tabs.iter().any(|h| h.read(cx).id == x))
                     .copied()
-                    .unwrap_or_else(|| self.tabs[pos.min(self.tabs.len() - 1)].id);
+                    .unwrap_or_else(|| self.tabs[pos.min(self.tabs.len() - 1)].read(cx).id);
                 self.activate_tab(next, cx);
             }
             self.tab_mru.retain(|&x| x != id);
-            self.maybe_fetch_dir(cx);
             // 在线圆点 / 专用命令组随连接消失。
             self.refresh_tree(cx);
             cx.notify();
@@ -1374,9 +1298,13 @@ impl AppUi {
         if self.tabs.len() < 2 {
             return;
         }
-        let pos = self.tabs.iter().position(|t| t.id == self.active_id).unwrap_or(0);
+        let pos = self
+            .tabs
+            .iter()
+            .position(|h| h.read(cx).id == self.active_id)
+            .unwrap_or(0);
         let next = (pos as i32 + dir).rem_euclid(self.tabs.len() as i32) as usize;
-        self.activate_tab(self.tabs[next].id, cx);
+        self.activate_tab(self.tabs[next].read(cx).id, cx);
         self.refresh_tree(cx);
         cx.notify();
     }
@@ -1388,33 +1316,21 @@ impl AppUi {
 
     pub fn toggle_right(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.right_open = !self.right_open;
-        // 展开后按当前页立即取数；收起期间各页零取数（ticker/回页入口再续）。
-        if self.right_open {
-            match self.right_page {
-                RightPage::Dir => self.maybe_fetch_dir(cx),
-                RightPage::SysInfo => self.maybe_probe_sysinfo(cx),
-                RightPage::Processes => self.maybe_probe_procs(cx),
-                RightPage::Sessions => {}
-            }
-        }
+        // 面板状态变化 → 激活宿主 interest 同步（展开即取数，收起即零流量）。
+        self.sync_interest(cx);
         cx.notify();
     }
 
     /// 工具按钮选择右面板页：点激活中的工具 = 收起面板；点其它 = 切页并展开。
-    /// 切到对应页立即取数，不等 ticker / 后续交互。
+    /// 切到对应页立即取数（经宿主 interest 闸门），不等 ticker / 后续交互。
     pub(crate) fn select_right_page(&mut self, page: RightPage, cx: &mut Context<Self>) {
         if self.right_open && self.right_page == page {
             self.right_open = false;
         } else {
             self.right_open = true;
             self.right_page = page;
-            match page {
-                RightPage::Dir => self.maybe_fetch_dir(cx),
-                RightPage::SysInfo => self.maybe_probe_sysinfo(cx),
-                RightPage::Processes => self.maybe_probe_procs(cx),
-                RightPage::Sessions => {}
-            }
         }
+        self.sync_interest(cx);
         cx.notify();
     }
 
@@ -1423,13 +1339,9 @@ impl AppUi {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let Ok(()) = this.update(cx, |ui, cx| {
-                    if ui.right_open {
-                        // 系统信息页可见时驱动探针（在飞自动跳过）。
-                        ui.maybe_probe_sysinfo(cx);
-                        // 进程页探针自带 sleep 1，maybe 内另按 4s 节流。
-                        ui.maybe_probe_procs(cx);
-                        // 传输区：速度差分 + 完成回执（上传完刷新目录树）。
-                        ui.tick_transfers(cx);
+                    // 会话状态页（按 tab 列状态/流量/时长）需要 1s 心跳重绘；
+                    // 各连接面板数据的探针与差分由各宿主自己的 ticker 负责。
+                    if ui.right_open && ui.right_page == RightPage::Sessions {
                         cx.notify();
                     }
                 }) else {
@@ -1598,15 +1510,16 @@ impl AppUi {
     /// 件 = px_3×2 + gap_1×2 + 前缀图标/圆点 + 关闭钮 + 激活边框余量），判定
     /// 是否溢出、维护滚动上限，并在激活 tab 变化时把它滚入视野。
     /// 返回是否溢出（决定 ‹ › 按钮与视口裁切是否登场）。
-    fn layout_tabs(&mut self, window: &Window, main_w: f32) -> bool {
+    fn layout_tabs(&mut self, window: &Window, main_w: f32, cx: &App) -> bool {
         let mut font = window.text_style().font();
         font.family = "System UI".into();
         // 与 tab_button 同口径：标题 14 字截断 + 12.5px。
         let widths: Vec<f32> = self
             .tabs
             .iter()
-            .map(|t| {
-                let title: String = t.title.chars().take(14).collect();
+            .map(|h| {
+                let h = h.read(cx);
+                let title: String = h.title.chars().take(14).collect();
                 let run = gpui::TextRun {
                     len: title.len(),
                     font: font.clone(),
@@ -1621,7 +1534,7 @@ impl AppUi {
                         .shape_line(title.into(), px(12.5), &[run], None)
                         .width,
                 );
-                let lead = if t.icon.is_some() { 13. } else { 7. };
+                let lead = if h.icon.is_some() { 13. } else { 7. };
                 // 测宽略偏松无害（滚动范围稍宽）；偏紧会让绝对定位 strip 估宽
                 // 不足、末位 tab 露不全，故向上取整再加边框余量。
                 (24. + 8. + lead + text_w.ceil() + 16. + 2.).min(190.)
@@ -1644,8 +1557,8 @@ impl AppUi {
             if self.tab_scroll_focus != self.active_id {
                 self.tab_scroll_focus = self.active_id;
                 let mut x = 0.;
-                for (t, w) in self.tabs.iter().zip(&widths) {
-                    if t.id == self.active_id {
+                for (h, w) in self.tabs.iter().zip(&widths) {
+                    if h.read(cx).id == self.active_id {
                         if x < self.tab_scroll_x {
                             self.tab_scroll_x = x;
                         }
@@ -1662,12 +1575,14 @@ impl AppUi {
         overflow
     }
 
-    fn tab_button(&self, tab: &Tab, cx: &Context<Self>) -> AnyElement {
+    fn tab_button(&self, host: &Entity<SessionHost>, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let id = tab.id;
+        let h = host.read(cx);
+        let id = h.id;
         let active = id == self.active_id;
-        let dot = tab.state_dot(&pal);
-        let title: String = tab.title.chars().take(14).collect();
+        let dot = h.state_dot(&pal);
+        let title: String = h.title.chars().take(14).collect();
+        let has_icon = h.icon.is_some();
         let mut btn = div()
             .id(("tab", id as usize))
             .flex()
@@ -1712,14 +1627,15 @@ impl AppUi {
             btn = btn.text_color(rgb(pal.muted)).hover(|s| s.bg(pal.surface(pal.card)).rounded_tl(px(8.)).rounded_tr(px(8.)));
         }
         // 前缀图标与侧栏节点一致；状态以图标着色表达（无图标回退圆点）
-        let leading = match &tab.icon {
-            Some(icon_name) => gpui::svg()
-                .path(icons::asset_path(icon_name))
+        let leading = if has_icon {
+            gpui::svg()
+                .path(icons::asset_path(h.icon.as_deref().unwrap_or("server")))
                 .size(px(13.))
                 .flex_none()
                 .text_color(rgb(dot))
-                .into_any_element(),
-            None => div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot)).into_any_element(),
+                .into_any_element()
+        } else {
+            div().size(px(7.)).flex_none().rounded_full().bg(rgb(dot)).into_any_element()
         };
         btn.child(leading)
             .child(div().child(title))
@@ -1747,7 +1663,7 @@ impl AppUi {
 
     fn render_titlebar(&self, tabs_overflow: bool, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let tabs: Vec<AnyElement> = self.tabs.iter().map(|t| self.tab_button(t, cx)).collect();
+        let tabs: Vec<AnyElement> = self.tabs.iter().map(|h| self.tab_button(h, cx)).collect();
         // tab 条视口：相对定位裁切容器，内部 strip 绝对定位按 -tab_scroll_x
         // 平移——tab 保持自然宽（flex_none 不收缩），溢出部分被视口裁掉。
         let viewport = div()
@@ -1876,8 +1792,8 @@ impl AppUi {
         btn.into_any_element()
     }
 
-    pub(crate) fn host_is_live(&self, host: &str, port: u16) -> bool {
-        let in_tabs = self.tabs.iter().any(|t| match &t.kind {
+    pub(crate) fn host_is_live(&self, cx: &App, host: &str, port: u16) -> bool {
+        let in_tabs = self.tabs.iter().any(|h| match &h.read(cx).kind {
             TabKind::Live { session, .. } => {
                 session.params.host == host && session.params.port == port
             }
@@ -1903,6 +1819,8 @@ impl AppUi {
     /// 同侧栏「树/快捷栏」模式；会话状态独立成页见 [`Self::render_sessions_panel`]）。
     fn render_right_dir(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
+        let host = self.active_host(cx);
+        let host_ref = host.as_ref();
         // 传输区有效高度（窗口过矮时钳制，持久值不动）；树区底部让位。
         let transfer_h =
             self.dir_transfer_h.min(crate::dir_panel::dir_transfer_max_h(win_h));
@@ -1919,13 +1837,15 @@ impl AppUi {
             .border_l_1()
             .border_color(rgb(pal.divider()))
             .overflow_hidden()
-            .child(self.render_dir_title(cx))
-            .child(self.render_dir_path(cx))
-            .child(
-                self.render_dir_area(transfer_h + crate::dir_panel::DIR_SPLITTER_H, cx),
-            )
+            .child(SessionHost::render_dir_title(host_ref, cx))
+            .child(SessionHost::render_dir_path(host_ref, cx))
+            .child(SessionHost::render_dir_area(
+                host_ref,
+                transfer_h + crate::dir_panel::DIR_SPLITTER_H,
+                cx,
+            ))
             .child(self.render_dir_splitter(transfer_h, cx))
-            .child(self.render_dir_transfer(transfer_h, cx))
+            .child(SessionHost::render_transfer_list(host_ref, transfer_h, cx))
             // 左缘宽度拖柄（最上层）
             .child(self.render_right_width_handle(cx))
             .into_any_element()
@@ -1936,19 +1856,20 @@ impl AppUi {
     fn render_sessions_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
         let mut rows: Vec<AnyElement> = Vec::new();
-        for tab in &self.tabs {
-            let (color, state) = tab.state_text(&pal, self.loc);
-            let (down, up, dur) = match &tab.kind {
+        for host in &self.tabs {
+            let h = host.read(cx);
+            let (color, state) = h.state_text(&pal, self.loc);
+            let (down, up, dur) = match &h.kind {
                 TabKind::Live { session, opened_at, .. } => {
                     let (i, o) = session.stats.bytes();
                     (fmt_bytes(i), fmt_bytes(o), fmt_duration(self.loc, opened_at.elapsed().as_secs()))
                 }
                 _ => ("—".into(), "—".into(), "—".into()),
             };
-            let active = tab.id == self.active_id;
-            let stat_tab_id = tab.id;
+            let active = h.id == self.active_id;
+            let stat_tab_id = h.id;
             let mut row = div()
-                    .id(("stat", tab.id as usize))
+                    .id(("stat", h.id as usize))
                     .flex_col()
                     .gap_1()
                     .px_3()
@@ -1973,7 +1894,7 @@ impl AppUi {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(pal.text))
-                                    .child(tab.title.chars().take(16).collect::<String>()),
+                                    .child(h.title.chars().take(16).collect::<String>()),
                             )
                             .child(
                                 div()
@@ -1996,9 +1917,9 @@ impl AppUi {
                             .child(format!("⏱ {dur}")),
                     );
             // P2P 会话：链路（直连/中继）+ 双端公网出口。
-            if let TabKind::Live { session, .. } = &tab.kind {
+            if let TabKind::Live { session, .. } = &h.kind {
                 if matches!(session.params.transport, Transport::Iroh { .. }) {
-                    for line in self.net_rows(tab.id) {
+                    for line in h.net_rows(&pal, self.loc) {
                         row = row.child(line);
                     }
                 }
@@ -2071,15 +1992,15 @@ impl AppUi {
             .text_size(px(11.))
             .text_color(rgb(pal.dim))
             .child(div().child(crate::i18n::t(cx, crate::i18n::Tr::SessionStatus)));
-        if let Some(tab) = self.active_live_tab() {
-            let name: String = tab.title.chars().take(18).collect();
+        if let Some(host) = self.active_host(cx) {
+            let name: String = host.read(cx).title.chars().take(18).collect();
             row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
         }
         row.into_any_element()
     }
 
     /// 右缘全高工具栏：上半是右面板的工具按钮（页面切换；点击激活中的工具收起面板），
-    /// 钉底是左栏开合与设置。全部带多语言 tooltip（系统文字一律走 i18n）。
+    /// 钉底是右栏开合与设置。全部带多语言 tooltip（系统文字一律走 i18n）。
     fn render_right_toolbar(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
         let dir_active = self.right_open && self.right_page == RightPage::Dir;
@@ -2133,12 +2054,12 @@ impl AppUi {
             ))
             .child(div().flex_1())
             .child(self.toolbar_button(
-                "rt-toggle-left",
-                |fg: u32| div().text_size(px(15.)).text_color(rgb(fg)).child("◧").into_any_element(),
-                self.left_open,
+                "rt-toggle-right",
+                |fg: u32| div().text_size(px(15.)).text_color(rgb(fg)).child("◨").into_any_element(),
+                self.right_open,
                 crate::i18n::Tr::TipToggleSidebar,
                 cx,
-                |this, w, cx| this.toggle_left(w, cx),
+                |this, w, cx| this.toggle_right(w, cx),
             ))
             .child(self.toolbar_button(
                 "rt-settings",
@@ -2232,7 +2153,7 @@ impl AppUi {
 
     fn render_center(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_id) else {
+        let Some(host) = self.tabs.iter().find(|h| h.read(cx).id == self.active_id) else {
             return div()
                 .size_full()
                 .flex()
@@ -2254,9 +2175,14 @@ impl AppUi {
         };
         let center_w = self.center_w(win_w);
         let center_h = (win_h - TITLEBAR_H).max(0.);
-        match &tab.kind {
-            TabKind::Connecting { params } => {
-                // 展示名 = 别名（tab.title 建立时已按 别名>host>NodeID前8 位解析）。
+        // 先把渲染所需的宿主数据拷出（避免跨闭包借用 cx）。
+        let (title, host_id, kind) = {
+            let h = host.read(cx);
+            (h.title.clone(), h.id, h.kind.clone())
+        };
+        match kind {
+            TabKind::Connecting { .. } => {
+                // 展示名 = 别名（title 建立时已按 别名>host>NodeID前8 位解析）。
                 div()
                     .absolute()
                     .top_0()
@@ -2269,8 +2195,8 @@ impl AppUi {
                     .items_center()
                     .justify_center()
                     .bg(pal.surface(pal.bg))
-                    .child(div().text_size(px(15.)).child(crate::i18n::tf(cx, crate::i18n::Tr::ConnectingTo, &[&tab.title])))
-                    .child(self.connect_log_box(tab.id, params))
+                    .child(div().text_size(px(15.)).child(crate::i18n::tf(cx, crate::i18n::Tr::ConnectingTo, &[&title])))
+                    .child(host.read(cx).render_connect_log(cx))
                     .into_any_element()
             }
             TabKind::Live { term, session, opened_at } => {
@@ -2280,9 +2206,9 @@ impl AppUi {
                 }
                 let (down, up) = session.stats.bytes();
                 let user = session.params.username.clone();
-                let tab_id = tab.id;
                 // 链路标签（仅 P2P）：直连/中继/混合，探测完成前显示「检测中」。
-                let path_chip = self.net_path_chip(tab.id, session, cx);
+                let path_chip = host.read(cx).net_path_chip(cx);
+                let rtt_ms = host.read(cx).net.as_ref().and_then(|n| n.rtt_ms);
                 // 注意：终端区不能用嵌套列里的 flex_1（gpui 0.2.2 实测高度塌 0，
                 // 终端空白），改为绝对定位：终端填 [0, 状态栏高]，状态栏钉底。
                 let term_h = (center_h - 26.).max(0.);
@@ -2299,6 +2225,7 @@ impl AppUi {
                         cx.notify();
                     }
                 });
+                let host_disconnect = host.clone();
                 div()
                     .absolute()
                     .top_0()
@@ -2315,7 +2242,7 @@ impl AppUi {
                             .h(px(term_h))
                             .child(scroll_area::ScrollArea::virtual_y(
                                 self.term_scroll_state.clone(),
-                                term.clone(),
+                                term,
                                 (max_hist - offset) as f32,
                                 max_hist as f32,
                                 screen_rows as f32,
@@ -2343,7 +2270,7 @@ impl AppUi {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(pal.muted))
-                            .child(format!("{} · {}", tab.title, user)),
+                            .child(format!("{} · {}", title, user)),
                     )
                     .children(path_chip)
                     .child(
@@ -2360,10 +2287,7 @@ impl AppUi {
                     .child(div().flex_1())
                     .children(
                         // 会话往返延迟（实测；随承流路径变化）：≤30ms 绿 / ≤80ms 黄 / 更高红。
-                        self.net_data
-                            .get(&tab.id)
-                            .and_then(|n| n.rtt_ms)
-                            .map(|ms| {
+                        rtt_ms.map(|ms| {
                                 let color = if ms <= 30 {
                                     pal.ok
                                 } else if ms <= 80 {
@@ -2380,7 +2304,7 @@ impl AppUi {
                     )
                     .child(
                         div()
-                            .id(("btn-tab-disconnect", tab_id as usize))
+                            .id(("btn-tab-disconnect", host_id as usize))
                                     .px_2()
                                     .h(px(18.))
                                     .flex()
@@ -2392,20 +2316,14 @@ impl AppUi {
                                     .border_color(rgb(pal.border))
                                     .hover(|s| s.border_color(rgb(pal.error)))
                                     .child(crate::i18n::t(cx, crate::i18n::Tr::Disconnect))
-                                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
-                                        this.mark_tab_closed(tab_id, crate::i18n::t(cx, crate::i18n::Tr::ReasonManualDisconnect), cx);
-                                        if let Some(t) = this.tabs.iter().find(|t| t.id == tab_id) {
-                                            if let TabKind::Live { session, .. } = &t.kind {
-                                                session.close();
-                                            }
-                                        }
-                                    })),
+                                    .on_click(move |_ev: &ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                                        host_disconnect.update(cx, |h, cx| h.disconnect(cx));
+                                    }),
                             ),
                     )
                     .into_any_element()
             }
-            TabKind::Failed { params, error } => {
-                let tab_id = tab.id;
+            TabKind::Failed { error, .. } => {
                 div()
                     .absolute()
                     .top_0()
@@ -2418,23 +2336,24 @@ impl AppUi {
                     .justify_center()
                     .gap_3()
                     .bg(pal.surface(pal.bg))
-                    .child(div().text_size(px(15.)).text_color(rgb(pal.error)).child(crate::i18n::tf(cx, crate::i18n::Tr::ConnFailed, &[&tab.title])))
+                    .child(div().text_size(px(15.)).text_color(rgb(pal.error)).child(crate::i18n::tf(cx, crate::i18n::Tr::ConnFailed, &[&title])))
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(pal.muted))
                             .max_w(px(480.))
-                            .child(error.clone()),
+                            .child(error),
                     )
                     // 过程日志随失败保留——定位卡在哪个阶段。
-                    .child(self.connect_log_box(tab_id, params))
-                    .child(
+                    .child(host.read(cx).render_connect_log(cx))
+                    .child({
+                        let host_retry = host.clone();
                         div()
                             .flex()
                             .gap_3()
                             .child(
                                 div()
-                                    .id(("btn-retry", tab_id as usize))
+                                    .id(("btn-retry", host_id as usize))
                                     .h(px(30.))
                                     .px_5()
                                     .flex()
@@ -2445,13 +2364,13 @@ impl AppUi {
                                     .text_size(px(13.))
                                     .hover(|s| s.bg(rgb(pal.accent)))
                                     .child(crate::i18n::t(cx, crate::i18n::Tr::Reconnect))
-                                    .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
-                                        this.retry_tab(tab_id, cx);
-                                    })),
+                                    .on_click(move |_ev: &ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                                        host_retry.update(cx, |h, cx| h.retry(cx));
+                                    }),
                             )
                             .child(
                                 div()
-                                    .id(("btn-close-failed", tab_id as usize))
+                                    .id(("btn-close-failed", host_id as usize))
                                     .h(px(30.))
                                     .px_5()
                                     .flex()
@@ -2464,267 +2383,41 @@ impl AppUi {
                                     .hover(|s| s.border_color(rgb(pal.error)))
                                     .child(crate::i18n::t(cx, crate::i18n::Tr::Close))
                                     .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
-                                        this.close_tab_by_id(tab_id, cx);
+                                        this.close_tab_by_id(host_id, cx);
                                     })),
-                            ),
-                    )
+                            )
+                    })
                     .into_any_element()
             }
         }
     }
 
-    // ---------- 连接过程日志 / P2P 网络情况（渲染辅助） ----------
-
-    /// 阶段文案（带目标/认证方式参数；语言实时取）。
-    fn connect_step_text(&self, params: &ConnectParams, step: ConnectStep) -> String {
-        use crate::i18n::Tr;
-        let loc = self.loc;
-        let t = |k: Tr| crate::i18n::tl(loc, k).to_string();
-        let tf = |k: Tr, args: &[&str]| crate::i18n::tlf(loc, k, args);
-        match step {
-            ConnectStep::TcpDial => {
-                tf(Tr::StepTcp, &[&format!("{}:{}", params.host, params.port)])
-            }
-            ConnectStep::IrohEndpoint => t(Tr::StepIrohEndpoint),
-            ConnectStep::IrohOnline => t(Tr::StepIrohOnline),
-            ConnectStep::IrohConnect => {
-                let short: String = params.host.chars().take(8).collect();
-                tf(Tr::StepIrohConnect, &[&short])
-            }
-            ConnectStep::IrohStream => t(Tr::StepIrohStream),
-            ConnectStep::SshHandshake => t(Tr::StepSshHandshake),
-            ConnectStep::SshAuth => {
-                let how = match &params.auth {
-                    AuthMethod::Password(_) => t(Tr::AuthPassword),
-                    AuthMethod::Key { .. } => t(Tr::AuthKey),
-                };
-                tf(Tr::StepSshAuth, &[&how])
-            }
-            ConnectStep::SshChannel => t(Tr::StepSshChannel),
-            ConnectStep::SshPty => t(Tr::StepSshPty),
-            ConnectStep::Done => t(Tr::StepDone),
-        }
-    }
-
-    /// 连接过程日志框（连接中/失败页共用）：等宽多行，新行自底增长。
-    /// 无日志时返回空元素（占位不影响布局）。
-    fn connect_log_box(&self, tab_id: u64, params: &ConnectParams) -> AnyElement {
-        let pal = self.theme();
-        let Some(steps) = self.connect_log.get(&tab_id) else {
-            return div().into_any_element();
-        };
-        if steps.is_empty() {
-            return div().into_any_element();
-        }
-        let mut lines = div().flex().flex_col().gap(px(2.));
-        for (ms, step) in steps {
-            lines = lines.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(44.))
-                            .flex_none()
-                            .text_color(rgb(pal.dim))
-                            .child(fmt_step_ms(*ms)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(match step {
-                                ConnectStep::Done => pal.ok,
-                                _ => pal.muted,
-                            }))
-                            .child(self.connect_step_text(params, *step)),
-                    ),
-            );
-        }
-        div()
-            .id(gpui::SharedString::from(format!("conn-log-{tab_id}")))
-            .w(px(430.))
-            .max_h(px(230.))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(pal.divider()))
-            .bg(pal.surface(pal.panel))
-            .p_3()
-            .font_family("Menlo")
-            .text_size(px(11.))
-            .child(lines)
-            .into_any_element()
-    }
-
-    /// 状态栏链路标签（仅 P2P 会话）：直连/中继/混合；探测中显示「网络检测中…」。
-    /// 悬停 tooltip 解释当前模式的含义（多语言即时生效）。
-    fn net_path_chip(
-        &self,
-        tab_id: u64,
-        session: &Session,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        if !matches!(session.params.transport, Transport::Iroh { .. }) {
-            return None;
-        }
-        let pal = self.theme();
-        let kit = pal.kit();
-        let t = |k: crate::i18n::Tr| crate::i18n::t(cx, k);
-        let (label, color, tip) = match self.net_data.get(&tab_id).and_then(|n| n.path.as_ref()) {
-            Some(Ok(p)) => {
-                let (label, tip_key) = if p.direct.is_some() && p.relayed {
-                    (t(crate::i18n::Tr::NetMixed), crate::i18n::Tr::NetTipMixed)
-                } else if p.direct.is_some() {
-                    (t(crate::i18n::Tr::NetDirect), crate::i18n::Tr::NetTipDirect)
-                } else {
-                    (t(crate::i18n::Tr::NetRelay), crate::i18n::Tr::NetTipRelay)
-                };
-                let color = if p.direct.is_some() && p.relayed {
-                    pal.accent
-                } else if p.direct.is_some() {
-                    pal.ok
-                } else {
-                    pal.warn
-                };
-                (label, color, Some(tip_key))
-            }
-            Some(Err(_)) => (t(crate::i18n::Tr::NetUnknown), pal.dim, None),
-            None => (t(crate::i18n::Tr::NetDetecting), pal.dim, None),
-        };
-        let mut chip = div().id(("net-path-chip", tab_id as usize)).text_size(px(11.)).text_color(rgb(color));
-        if let Some(tip_key) = tip {
-            chip = chip.tooltip(move |_, cx| {
-                ui_kit::base::tooltip::tip(crate::i18n::t(cx, tip_key), kit, cx)
-            });
-        }
-        Some(chip.child(label).into_any_element())
-    }
-
-    /// 会话状态页·P2P 网络行（链路 / 本端 / 对端；逐项显示探测进度）。
-    fn net_rows(&self, tab_id: u64) -> Vec<AnyElement> {
-        use crate::i18n::Tr;
-        let pal = self.theme();
-        let loc = self.loc;
-        let t = |k: Tr| crate::i18n::tl(loc, k);
-        let net = match self.net_data.get(&tab_id) {
-            Some(n) => n,
-            None => return Vec::new(),
-        };
-        let mut rows = Vec::new();
-        let line = |label: &str, value: String, color: u32| {
-            div()
-                .flex()
-                .justify_between()
-                .text_size(px(10.5))
-                .child(div().text_color(rgb(pal.dim)).child(label.to_string()))
-                .child(div().text_color(rgb(color)).child(value))
-                .into_any_element()
-        };
-        // 链路（悬停 tooltip 解释当前模式含义）
-        let (value, color, tip_key) = match net.path.as_ref() {
-            Some(Ok(p)) => {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(d) = &p.direct {
-                    parts.push(format!("{} {}", t(Tr::NetDirect), d));
-                }
-                if p.relayed {
-                    parts.push(format!("{} {}", t(Tr::NetRelay), p.relay_url.as_deref().unwrap_or("")));
-                }
-                let tip_key = if p.direct.is_some() && p.relayed {
-                    Tr::NetTipMixed
-                } else if p.direct.is_some() {
-                    Tr::NetTipDirect
-                } else {
-                    Tr::NetTipRelay
-                };
-                (parts.join(" + "), pal.text, Some(tip_key))
-            }
-            Some(Err(_)) => (t(Tr::NetDetectFail).to_string(), pal.dim, None),
-            None => (t(Tr::NetDetecting).to_string(), pal.dim, None),
-        };
-        let mut path_row = div()
-            .id(("net-path-row", tab_id as usize))
-            .flex()
-            .justify_between()
-            .text_size(px(10.5))
-            .child(div().text_color(rgb(pal.dim)).child(t(Tr::NetPath)))
-            .child(div().text_color(rgb(color)).child(value));
-        if let Some(k) = tip_key {
-            let kit = pal.kit();
-            path_row = path_row.tooltip(move |_, cx| {
-                ui_kit::base::tooltip::tip(crate::i18n::t(cx, k), kit, cx)
-            });
-        }
-        rows.push(path_row.into_any_element());
-        // 本端 / 对端
-        for (label, item) in [
-            (t(Tr::NetLocal), &net.local),
-            (t(Tr::NetRemote), &net.remote),
-        ] {
-            let (value, color) = match item {
-                Some(Ok(i)) => (format!("{} · {} · {}", i.ip, i.country, i.isp), pal.muted),
-                Some(Err(_)) => (t(Tr::NetDetectFail).to_string(), pal.dim),
-                None => (t(Tr::NetDetecting).to_string(), pal.dim),
-            };
-            rows.push(line(&label, value, color));
-        }
-        // 会话往返延迟（实测）：中继 ≈ 50ms 级 / 直连 ≈ 10ms 级，切换即时反映。
-        if let Some(ms) = net.rtt_ms {
-            rows.push(line(&t(Tr::NetRtt), format!("{ms} ms"), pal.muted));
-        }
-        rows
-    }
-
-    /// 从系统信息捕获机器配置摘要（"2C 4G 60G"）写回服务器节点。
-    /// sysinfo 探针每次成功 ingest 后调用；与库内值一致时跳过（不刷树）。
-    pub(crate) fn capture_server_spec(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some((cores, mem_total, disk_total)) = self.sys_data.get(&tab_id).and_then(|st| {
-            let s = st.stat.as_ref()?;
-            let l = st.live.as_ref()?;
-            Some((s.cores, l.mem_total, l.disk_total))
-        }) else {
-            return;
-        };
-        // 按 1000 进制（GB）取整：与硬件标称一致（df/meminfo 的 GiB 换算会偏小）。
-        let gb = |b: u64| (b as f64 / 1e9).round() as u64;
-        let spec = format!("{}C {}G {}G", cores.max(1), gb(mem_total), gb(disk_total));
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else { return };
-        let TabKind::Live { session, .. } = &tab.kind else { return };
-        let params = &session.params;
+    /// 机器配置摘要（"2C 4G 60G"）写回服务器节点（宿主 sysinfo 探针回调）。
+    /// 与库内值一致时跳过（不刷树）。
+    pub(crate) fn apply_server_spec(
+        &mut self,
+        params: &ConnectParams,
+        spec: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(node) = self.db.server_by_addr(&params.host, params.port).cloned() else { return };
         let NodeKind::Server(mut data) = node.kind else { return };
         if data.spec == spec {
             return;
         }
-        data.spec = spec;
+        data.spec = spec.to_string();
         self.db.update_node(node.id, &node.name, NodeKind::Server(data));
         self.refresh_tree(cx);
     }
 
-    /// 激活 tab：置激活 + 记录最近使用序（MRU）+ 目录补取。
-    /// 需要联动树的调用方（tab 点击/新连接）随后自行 refresh_tree。
+    /// 激活 tab：置激活 + 记录最近使用序（MRU）+ 面板 interest 同步（目录补取
+    /// 经宿主闸门）。需要联动树的调用方（tab 点击/新连接）随后自行 refresh_tree。
     fn activate_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         self.active_id = id;
         self.tab_mru.retain(|&x| x != id);
         self.tab_mru.insert(0, id);
-        self.maybe_fetch_dir(cx);
+        self.sync_interest(cx);
         cx.notify();
-    }
-
-    pub fn retry_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            let params = match &tab.kind {
-                TabKind::Failed { params, .. } | TabKind::Connecting { params } => params.clone(),
-                _ => return,
-            };
-            tab.kind = TabKind::Connecting { params };
-            self.refresh_dir_tree(cx);
-            cx.notify();
-            self.connect_tab(tab_id, cx);
-        }
     }
 
 
@@ -2779,7 +2472,7 @@ impl Render for AppUi {
         };
         let main_w = self.center_w(win_w);
         // tab 条溢出布局（测宽/钳制/激活 tab 滚入视野）需 &mut + Window，渲染前算好。
-        let tabs_overflow = self.layout_tabs(window, main_w);
+        let tabs_overflow = self.layout_tabs(window, main_w, cx);
 
         let titlebar = self.render_titlebar(tabs_overflow, cx);
         let left = self.left_open.then(|| self.render_sidebar(window, cx));

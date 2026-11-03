@@ -330,6 +330,8 @@ pub enum Tr {
     MenuNewFolder,
     MenuNewSubfolder,
     MenuConnect,
+    /// 服务器右键：直接在独立连接窗中连接（不经主窗 tab）。
+    MenuConnectWindow,
     /// 「编辑…」
     MenuEdit,
     MenuPopTab,
@@ -774,6 +776,7 @@ impl Tr {
             Tr::MenuNewFolder => m!(loc, "新增文件夹", "New Folder"),
             Tr::MenuNewSubfolder => m!(loc, "新增子文件夹", "New Subfolder"),
             Tr::MenuConnect => m!(loc, "连接", "Connect"),
+            Tr::MenuConnectWindow => m!(loc, "在独立窗口中连接", "Connect in New Window"),
             Tr::MenuEdit => m!(loc, "编辑…", "Edit…"),
             Tr::MenuPopTab => m!(loc, "弹出独立窗口", "Pop Out to Window"),
             Tr::MenuPopTabDisabled => m!(

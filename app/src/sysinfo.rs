@@ -18,9 +18,9 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use gpui::{point, prelude::*, px, rgb, AnyElement, Bounds, Context, Hsla, Pixels, div};
+use gpui::{point, prelude::*, px, rgb, AnyElement, App, Bounds, Context, Entity, Hsla, Pixels, div};
 
-use crate::app_ui::RightPage;
+use crate::host::{SessionHost, TabKind};
 use crate::icons;
 use crate::theme::{self, PalFx};
 use ui_kit::base::panel::{Panel, PanelSize};
@@ -336,7 +336,7 @@ pub(crate) struct SysInfo {
 }
 
 impl SysInfo {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             error: None,
             stat: None,
@@ -486,30 +486,28 @@ pub(crate) fn fmt_uptime(loc: crate::i18n::Locale, secs: f64) -> String {
     }
 }
 
-// ---------- 行为（AppUi 扩展） ----------
+// ---------- 行为（宿主扩展） ----------
 
-impl crate::app_ui::AppUi {
-    /// ticker / 页面切换入口：面板可见且活跃 tab 在线时触发一次探针（在飞跳过）。
+impl SessionHost {
+    /// ticker / 页面切换入口：面板可见（interest.sys）且在线时触发一次探针（在飞跳过）。
     pub(crate) fn maybe_probe_sysinfo(&mut self, cx: &mut Context<Self>) {
-        if !self.right_open || self.right_page != RightPage::SysInfo {
+        if !self.interest.sys {
             return;
         }
-        let Some(tab) = self.active_live_tab() else { return };
-        let id = tab.id;
-        let st = self.sys_data.entry(id).or_insert_with(SysInfo::new);
-        if st.probing {
+        if !matches!(self.kind, TabKind::Live { .. }) {
             return;
         }
-        st.probing = true;
-        self.sysinfo_probe(id, cx);
+        if self.sys.probing {
+            return;
+        }
+        self.sys.probing = true;
+        self.sysinfo_probe(cx);
     }
 
     /// 后台跑探针；结果差分入状态并刷新。
-    fn sysinfo_probe(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(session) = self.live_session(tab_id) else {
-            if let Some(st) = self.sys_data.get_mut(&tab_id) {
-                st.probing = false;
-            }
+    fn sysinfo_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.live_session() else {
+            self.sys.probing = false;
             return;
         };
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -529,54 +527,56 @@ impl crate::app_ui::AppUi {
                 Ok(Err(_)) => Err("timeout".into()),
                 Err(_) => Err("background task failed".into()),
             };
-            let _ = this.update(cx, |ui, cx| {
+            let _ = this.update(cx, |h, cx| {
                 let now = Instant::now();
-                let Some(st) = ui.sys_data.get_mut(&tab_id) else { return };
-                st.probing = false;
+                h.sys.probing = false;
                 match out {
-                    Ok(text) => st.ingest(parse_probe(&text), now),
+                    Ok(text) => h.sys.ingest(parse_probe(&text), now),
                     // 已有数据后偶发失败（超时/断连瞬间）保持旧值静默；
                     // 从未成功过才显示错误。
                     Err(e) => {
-                        if st.stat.is_none() {
-                            st.error = Some(e);
+                        if h.sys.stat.is_none() {
+                            h.sys.error = Some(e);
                         }
                     }
                 }
                 // 机器配置摘要（2C 4G 60G）捕获入 db（变化才写，树行徽章展示）。
-                ui.capture_server_spec(tab_id, cx);
+                h.push_spec(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    // ---------- 渲染 ----------
-
-    /// 系统信息页右面板（右面板区域整页：标题行 + 滚动内容 + 宽度拖柄）。
-    pub(crate) fn render_sys_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        div()
-            .id("right-panel-sys")
-            .absolute()
-            .top_0()
-            .right(px(crate::theme::RIGHT_TOOLBAR_W))
-            .w(px(self.right_w))
-            .h(px(win_h))
-            .flex_col()
-            .bg(pal.surface(pal.panel))
-            .border_l_1()
-            .border_color(rgb(pal.divider()))
-            .overflow_hidden()
-            .child(self.render_sys_title(cx))
-            .child(self.render_sys_area(cx))
-            .child(self.render_right_width_handle(cx))
-            .into_any_element()
+    /// 机器配置摘要（"2C 4G 60G"）写回服务器节点（经主窗：DB 连接 + 侧栏树刷新；
+    /// 与库内值一致时主窗侧跳过）。
+    fn push_spec(&self, cx: &mut Context<Self>) {
+        let Some((cores, mem_total, disk_total)) = self
+            .sys
+            .stat
+            .as_ref()
+            .zip(self.sys.live.as_ref())
+            .map(|(s, l)| (s.cores, l.mem_total, l.disk_total))
+        else {
+            return;
+        };
+        // 按 1000 进制（GB）取整：与硬件标称一致（df/meminfo 的 GiB 换算会偏小）。
+        let gb = |b: u64| (b as f64 / 1e9).round() as u64;
+        let spec = format!("{}C {}G {}G", cores.max(1), gb(mem_total), gb(disk_total));
+        let params = match &self.kind {
+            TabKind::Live { session, .. } => session.params.clone(),
+            _ => return,
+        };
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |ui, cx| ui.apply_server_spec(&params, &spec, cx));
+        }
     }
 
-    /// 标题行：「系统信息 · 服务器名」+ ↻（立即重探）。
-    pub(crate) fn render_sys_title(&self, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
+    // ---------- 内容渲染（关联函数：主窗与连接窗共用） ----------
+
+    /// 标题行：「系统信息 · 服务器名」。
+    pub(crate) fn render_sys_title(host: Option<&Entity<Self>>, cx: &App) -> AnyElement {
+        let pal = theme::current(cx);
         let mut row = div()
             .id("sys-title")
             .flex()
@@ -587,38 +587,25 @@ impl crate::app_ui::AppUi {
             .text_size(px(11.))
             .text_color(rgb(pal.dim))
             .child(div().child(crate::i18n::t(cx, crate::i18n::Tr::SysTitle)));
-        if let Some(tab) = self.active_live_tab() {
-            let name: String = tab.title.chars().take(18).collect();
-            row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
+        if let Some(h) = host {
+            let h = h.read(cx);
+            if matches!(h.kind, TabKind::Live { .. }) {
+                let name: String = h.title.chars().take(18).collect();
+                row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
+            }
         }
-        row.child(div().flex_1())
-            // .child(
-            //     div()
-            //         .id("sys-refresh")
-            //         .flex()
-            //         .items_center()
-            //         .justify_center()
-            //         .size(px(20.))
-            //         .rounded_md()
-            //         .text_size(px(12.))
-            //         .text_color(rgb(pal.dim))
-            //         .hover(|s| s.bg(pal.surface(pal.card)).text_color(rgb(pal.text)))
-            //         .child("↻")
-            //         .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
-            //             // 在飞则不叠加；否则立即探一轮（ticker 最长 1s 后也会补）。
-            //             this.maybe_probe_sysinfo(cx);
-            //             cx.notify();
-            //         })),
-            // )
-            .into_any_element()
+        row.child(div().flex_1()).into_any_element()
     }
 
     /// 内容区四态：未连接 / 首探失败（错误）/ 首探在飞（等待）/ 滚动分区内容。
-    pub(crate) fn render_sys_area(&self, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        let live = self
-            .active_live_tab()
-            .and_then(|t| self.sys_data.get(&t.id).map(|st| (t.id, st)));
+    /// `host = None`（壳无激活宿主）或非 Live → 未连接引导态。
+    pub(crate) fn render_sys_area(host: Option<&Entity<Self>>, right_w: f32, cx: &App) -> AnyElement {
+        let pal = theme::current(cx);
+        let h = host.map(|e| e.read(cx));
+        let st = match &h {
+            Some(r) if matches!(r.kind, TabKind::Live { .. }) => Some((&r.sys, r.sys_scroll.clone())),
+            _ => None,
+        };
         let area = div()
             .id("sys-area")
             .absolute()
@@ -633,36 +620,60 @@ impl crate::app_ui::AppUi {
                 .child(div().px_3().text_size(px(11.)).text_color(rgb(color)).child(text))
                 .into_any_element()
         };
-        match live {
+        match st {
             None => hint(area, pal.dim, crate::i18n::t(cx, crate::i18n::Tr::SysEmptyHint).into()),
-            Some((_, st)) if st.stat.is_none() && st.error.is_some() => {
+            Some((st, _)) if st.stat.is_none() && st.error.is_some() => {
                 hint(area, pal.error, st.error.clone().unwrap_or_default())
             }
-            Some((_, st)) if st.stat.is_none() => {
+            Some((st, _)) if st.stat.is_none() => {
                 hint(area, pal.dim, crate::i18n::t(cx, crate::i18n::Tr::SysNoData).into())
             }
-            Some((_, st)) => area
+            Some((st, scroll)) => area
                 .child(
-                    ScrollArea::new(
-                        self.sys_scroll.clone(),
-                        self.render_sys_sections(st, cx),
-                    )
-                    .theme(self.theme().kit()),
+                    ScrollArea::new(scroll, render_sys_sections(st, right_w, cx))
+                        .theme(pal.kit()),
                 )
                 .into_any_element(),
         }
     }
+}
 
-    /// 分区内容（滚动容器子内容；宽度按面板宽扣滚动条与内边距）。
-    /// 每分区套 ui-kit `Panel`（Sm 模板：icon+标题+%徽标 tools+body；
-    /// 无底色、边框=分割线基线色、四周 4px 留白）。
-    fn render_sys_sections(&self, st: &SysInfo, cx: &Context<Self>) -> AnyElement {
+// ---------- 壳侧容器（AppUi 扩展：整页布局 + 宽度拖柄） ----------
+
+impl crate::app_ui::AppUi {
+    /// 系统信息页右面板（右面板区域整页：标题行 + 滚动内容 + 宽度拖柄）。
+    pub(crate) fn render_sys_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
-        let kit = pal.kit();
-        let content_w = (self.right_w - 14.).max(120.);
-        let inner = content_w - PanelSize::Sm.content_inset();
-        let stat = st.stat.as_ref().expect("render_sys_sections 仅在有数据时调用");
-        let live = st.live.as_ref();
+        let host = self.active_host(cx);
+        div()
+            .id("right-panel-sys")
+            .absolute()
+            .top_0()
+            .right(px(crate::theme::RIGHT_TOOLBAR_W))
+            .w(px(self.right_w))
+            .h(px(win_h))
+            .flex_col()
+            .bg(pal.surface(pal.panel))
+            .border_l_1()
+            .border_color(rgb(pal.divider()))
+            .overflow_hidden()
+            .child(SessionHost::render_sys_title(host.as_ref(), cx))
+            .child(SessionHost::render_sys_area(host.as_ref(), self.right_w, cx))
+            .child(self.render_right_width_handle(cx))
+            .into_any_element()
+    }
+}
+
+/// 分区内容（滚动容器子内容；宽度按面板宽扣滚动条与内边距）。
+/// 每分区套 ui-kit `Panel`（Sm 模板：icon+标题+%徽标 tools+body；
+/// 无底色、边框=分割线基线色、四周 4px 留白）。
+fn render_sys_sections(st: &SysInfo, right_w: f32, cx: &App) -> AnyElement {
+    let pal = theme::current(cx);
+    let kit = pal.kit();
+    let content_w = (right_w - 14.).max(120.);
+    let inner = content_w - PanelSize::Sm.content_inset();
+    let stat = st.stat.as_ref().expect("render_sys_sections 仅在有数据时调用");
+    let live = st.live.as_ref();
 
         // —— 系统：四行左右布局（主机名 / 系统+内核 / 时区 / 运行时间；值均纯文本）——
         let tz = match (&stat.tz, &stat.tz_gmt) {
@@ -692,7 +703,7 @@ impl crate::app_ui::AppUi {
             .child(sys_row(
                 cx,
                 crate::i18n::Tr::SysUptime,
-                fmt_uptime(self.loc, live.map(|l| l.uptime_s).unwrap_or(0.)),
+                fmt_uptime(crate::i18n::current(cx), live.map(|l| l.uptime_s).unwrap_or(0.)),
                 &pal,
             ));
 
@@ -858,7 +869,6 @@ impl crate::app_ui::AppUi {
                     .theme(kit),
             )
             .into_any_element()
-    }
 }
 
 // ---------- 渲染基元（无状态小件） ----------

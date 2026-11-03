@@ -35,11 +35,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{prelude::*, px, rgb, AnyElement, ClickEvent, Context, CursorStyle, MouseButton, MouseDownEvent, Window, div};
+use gpui::{prelude::*, px, rgb, AnyElement, ClickEvent, Context, CursorStyle, Entity, MouseButton, MouseDownEvent, Window, div};
 
-use sshrust_core::{ConnectParams, Session};
-
-use crate::app_ui::{RightPage, TabKind};
+use crate::host::{HostEvent, SessionHost, TabKind};
 use crate::icons;
 use crate::theme::PalFx;
 use ui_kit::pro::tree::{TreeEvent, TreeNodeData};
@@ -101,7 +99,7 @@ pub(crate) struct DirTree {
 }
 
 impl DirTree {
-    fn new(host_key: String) -> Self {
+    pub(crate) fn new(host_key: String) -> Self {
         Self {
             host_key,
             cwd: None,
@@ -256,66 +254,37 @@ fn build_level(
     }
 }
 
-// ---------- 行为（AppUi 扩展） ----------
+// ---------- 行为（宿主扩展：数据面 + 内容渲染；壳侧分割线在下方 AppUi 块） ----------
 
-impl crate::app_ui::AppUi {
-    /// 活跃 tab（仅 Live）：目录面板的数据归属。
-    pub(crate) fn active_live_tab(&self) -> Option<&crate::app_ui::Tab> {
-        self.tabs
-            .iter()
-            .find(|t| t.id == self.active_id && matches!(t.kind, TabKind::Live { .. }))
-    }
-
-    /// 指定 tab 的活跃会话句柄（弹出独立窗口的 tab 不在主窗口 tabs 里，不取）。
-    pub(crate) fn live_session(&self, tab_id: u64) -> Option<Session> {
-        self.tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .and_then(|t| match &t.kind {
-                TabKind::Live { session, .. } => Some(session.clone()),
-                _ => None,
-            })
-    }
-
-    /// tab 建立会话后登记其目录面板状态（已存在则保留，如重连/弹出送回）。
-    pub(crate) fn ensure_dir_data(&mut self, tab_id: u64, params: &ConnectParams) {
-        self.dir_data
-            .entry(tab_id)
-            .or_insert_with(|| DirTree::new(format!("{}:{}", params.host, params.port)));
-    }
-
-    /// 目录页是否可见（右面板开且当前页为目录）。不可见期间不发起任何取数。
-    pub(crate) fn dir_page_visible(&self) -> bool {
-        self.right_open && self.right_page == RightPage::Dir
-    }
-
+impl SessionHost {
     /// 目录页（重新）可见时同步取数并重建树：cwd 未知 → 初始 pwd（确立 home）；
-    /// 已知但清单未缓存（隐藏期间 cd 过）→ 补取 ls。切 tab / 回页 / 展开面板时调用。
+    /// 已知但清单未缓存（隐藏期间 cd 过）→ 补取 ls。回页 / 展开面板 / go_live 时由
+    /// [`SessionHost::set_interest`] 调用；interest.dir 关闭期间不发起任何取数（零流量）。
     pub(crate) fn maybe_fetch_dir(&mut self, cx: &mut Context<Self>) {
-        if !self.dir_page_visible() {
+        if !self.interest.dir {
             return;
         }
         enum Need {
             Pwd,
             Ls(String),
         }
-        let need = self.active_live_tab().and_then(|tab| {
-            let st = self.dir_data.get(&tab.id)?;
-            match st.cwd.as_deref() {
+        let need = if matches!(self.kind, TabKind::Live { .. }) {
+            match self.dir.cwd.as_deref() {
                 None => Some(Need::Pwd),
                 Some(cwd)
-                    if !st.cache.contains_key(cwd) && !st.loading.contains(cwd) =>
+                    if !self.dir.cache.contains_key(cwd) && !self.dir.loading.contains(cwd) =>
                 {
                     Some(Need::Ls(cwd.to_string()))
                 }
                 _ => None,
             }
-        });
-        if let Some((id, need)) = self.active_live_tab().map(|t| t.id).zip(need) {
-            match need {
-                Need::Pwd => self.dir_fetch_cwd(id, cx),
-                Need::Ls(path) => self.dir_fetch(id, path, cx),
-            }
+        } else {
+            None
+        };
+        match need {
+            Some(Need::Pwd) => self.dir_fetch_cwd(cx),
+            Some(Need::Ls(path)) => self.dir_fetch(path, cx),
+            None => {}
         }
         // 隐藏期间 cwd 变化只记录不重建，树实体可能停在旧根——这里统一对齐
         //（fetch 同步段已登记 loading，重建时占位/内容取值正确）。
@@ -327,9 +296,9 @@ impl crate::app_ui::AppUi {
     /// 页面可见时 cd 即取数+重建树根（与路径行同帧一致）：命中缓存直接显示，
     /// 未缓存先显示「…」占位，清单由 dir_fetch 异步补上；
     /// 页面隐藏时只记录 cwd 不取数（零流量），回页由 maybe_fetch_dir 补取。
-    pub(crate) fn on_terminal_cwd(&mut self, tab_id: u64, path: &str, cx: &mut Context<Self>) {
+    pub(crate) fn on_cwd(&mut self, path: &str, cx: &mut Context<Self>) {
         let resolved = if let Some(rest) = path.strip_prefix('~') {
-            match self.dir_data.get(&tab_id).and_then(|st| st.home.clone()) {
+            match self.dir.home.clone() {
                 Some(h) if rest.is_empty() => Some(h),
                 Some(h) if rest.starts_with('/') => {
                     Some(format!("{}{}", h.trim_end_matches('/'), rest))
@@ -340,19 +309,18 @@ impl crate::app_ui::AppUi {
             path.starts_with('/').then(|| path.to_string())
         };
         let Some(path) = resolved else { return };
-        let changed = match self.dir_data.get_mut(&tab_id) {
-            Some(st) if st.cwd.as_deref() != Some(path.as_str()) => {
-                st.cwd = Some(path.clone());
-                st.error = None;
-                true
-            }
-            _ => false,
+        let changed = if self.dir.cwd.as_deref() != Some(path.as_str()) {
+            self.dir.cwd = Some(path.clone());
+            self.dir.error = None;
+            true
+        } else {
+            false
         };
         if changed {
-            if self.dir_page_visible() {
+            if self.interest.dir {
                 // 先 fetch（同步段登记 loading / 命中缓存）再重建树，
                 // 保证重建时占位/内容二态取值正确。
-                self.dir_fetch(tab_id, path, cx);
+                self.dir_fetch(path, cx);
                 self.refresh_dir_tree(cx);
             }
             // 隐藏页：只记录 cwd，不取数不重建（零流量），回页时 maybe_fetch_dir 补。
@@ -360,13 +328,12 @@ impl crate::app_ui::AppUi {
     }
 
     /// 后台取目录清单（独立 exec 通道跑 ls）；结果回填缓存/错误并刷新树。
-    pub(crate) fn dir_fetch(&mut self, tab_id: u64, path: String, cx: &mut Context<Self>) {
-        let Some(session) = self.live_session(tab_id) else { return };
-        let Some(st) = self.dir_data.get_mut(&tab_id) else { return };
-        if st.cache.contains_key(&path) || st.loading.contains(&path) {
+    pub(crate) fn dir_fetch(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(session) = self.live_session() else { return };
+        if self.dir.cache.contains_key(&path) || self.dir.loading.contains(&path) {
             return;
         }
-        st.loading.insert(path.clone());
+        self.dir.loading.insert(path.clone());
         let cmd = ls_cmd(&path);
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let ran = crate::RUNTIME
@@ -381,27 +348,23 @@ impl crate::app_ui::AppUi {
                 Ok(Err(_)) => Err("timeout".into()),
                 Err(_) => Err("background task failed".into()),
             };
-            let _ = this.update(cx, |ui, cx| {
-                let is_cwd = ui
-                    .dir_data
-                    .get(&tab_id)
-                    .is_some_and(|st| st.cwd.as_deref() == Some(path.as_str()));
-                let Some(st) = ui.dir_data.get_mut(&tab_id) else { return };
-                st.loading.remove(&path);
+            let _ = this.update(cx, |h, cx| {
+                let is_cwd = h.dir.cwd.as_deref() == Some(path.as_str());
+                h.dir.loading.remove(&path);
                 match out {
                     Ok(text) => {
-                        st.cache.insert(path.clone(), parse_ls(&text));
+                        h.dir.cache.insert(path.clone(), parse_ls(&text));
                         if is_cwd {
-                            st.error = None;
+                            h.dir.error = None;
                         }
                     }
                     Err(e) => {
                         if is_cwd {
-                            st.error = Some(e);
+                            h.dir.error = Some(e);
                         }
                     }
                 }
-                ui.refresh_dir_tree(cx);
+                h.refresh_dir_tree(cx);
                 cx.notify();
             });
         })
@@ -410,11 +373,8 @@ impl crate::app_ui::AppUi {
 
     /// 初始 cwd 兜底：exec `pwd` 拿登录目录——同时确立 home（提示符 `~`
     /// 路径的展开基准）与首个 cwd；后续 cd 由提示符识别 / OSC 7 跟随。
-    pub(crate) fn dir_fetch_cwd(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(session) = self.live_session(tab_id) else { return };
-        if !self.dir_data.contains_key(&tab_id) {
-            return;
-        }
+    pub(crate) fn dir_fetch_cwd(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.live_session() else { return };
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let ran = crate::RUNTIME
                 .get()
@@ -428,63 +388,42 @@ impl crate::app_ui::AppUi {
                 _ => None,
             };
             if let Some(p) = path {
-                let _ = this.update(cx, |ui, cx| {
-                    if let Some(st) = ui.dir_data.get_mut(&tab_id) {
-                        st.home = Some(p.clone());
-                    }
-                    ui.on_terminal_cwd(tab_id, &p, cx);
+                let _ = this.update(cx, |h, cx| {
+                    h.dir.home = Some(p.clone());
+                    h.on_cwd(&p, cx);
                 });
             }
         })
         .detach();
     }
 
-    /// 目录树事件：展开未缓存目录 → 懒加载取清单；右键 → 传输菜单（下载/上传）。
+    /// 目录树事件：展开未缓存目录 → 懒加载取清单；右键 → 交壳挂菜单浮层
+    ///（文件=下载 / 目录或空白=上传，目标解析由壳完成——菜单浮层是壳的挂载位）。
     pub(crate) fn on_dir_tree_event(&mut self, ev: &TreeEvent, cx: &mut Context<Self>) {
         match ev {
             TreeEvent::Toggle { id, expanded: true } => {
-                let Some(tab_id) = self.active_live_tab().map(|t| t.id) else { return };
                 let Some(path) = self.dir_paths.get(id).map(|(p, _)| p.clone()) else { return };
-                let cached = self
-                    .dir_data
-                    .get(&tab_id)
-                    .is_some_and(|st| st.cache.contains_key(&path));
-                if !cached {
-                    self.dir_fetch(tab_id, path, cx);
+                if !self.dir.cache.contains_key(&path) {
+                    self.dir_fetch(path, cx);
                 }
             }
             TreeEvent::ContextMenu { id, position } => {
-                // 文件 → 下载；目录/空白 → 上传到该目录（空白 = 当前 cwd）。
-                let target = match id.and_then(|id| self.dir_paths.get(&id)) {
-                    Some((path, true)) => crate::sidebar::MenuTarget::DirDir(path.clone()),
-                    Some((path, false)) => crate::sidebar::MenuTarget::DirFile(path.clone()),
-                    None => {
-                        let cwd = self
-                            .active_live_tab()
-                            .and_then(|t| self.dir_data.get(&t.id))
-                            .and_then(|st| st.cwd.clone());
-                        match cwd {
-                            Some(cwd) => crate::sidebar::MenuTarget::DirBlank(cwd),
-                            None => return,
-                        }
-                    }
-                };
-                self.open_menu(target, *position, cx);
+                cx.emit(HostEvent::DirMenu { id: *id, position: *position });
             }
             _ => {}
         }
     }
 
-    /// 把活跃 tab 的目录数据推入树组件（tab 切换/数据到达/主题变化后调用）。
+    /// 把本宿主的目录数据推入自己的树组件（数据到达 / 主题变化后调用；
+    /// 树随宿主走，切 tab 不再需要重建）。
     pub(crate) fn refresh_dir_tree(&mut self, cx: &mut Context<Self>) {
-        let kit = self.theme().kit();
+        let pal = crate::theme::current(cx);
+        let kit = pal.kit();
         let mut paths = HashMap::new();
-        let forest = match self
-            .active_live_tab()
-            .and_then(|t| self.dir_data.get(&t.id).map(|st| (t, st)))
-        {
-            Some((_tab, st)) => dir_forest(st, &self.theme(), &mut paths),
-            None => Vec::new(),
+        let forest = if matches!(self.kind, TabKind::Live { .. }) {
+            dir_forest(&self.dir, &pal, &mut paths)
+        } else {
+            Vec::new()
         };
         self.dir_paths = paths;
         self.dir_tree.update(cx, |t, cx| {
@@ -493,11 +432,22 @@ impl crate::app_ui::AppUi {
         });
     }
 
-    // ---------- 渲染 ----------
+    /// 重取当前目录清单（标题行 ↻）：清缓存后立即重建（根层回到「…」占位），
+    /// 清单由取数完成回调补上。
+    pub(crate) fn dir_refresh_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(cwd) = self.dir.cwd.clone() {
+            self.dir.cache.remove(&cwd);
+            self.dir_fetch(cwd, cx);
+            self.refresh_dir_tree(cx);
+        }
+        cx.notify();
+    }
+
+    // ---------- 内容渲染（关联函数：主窗与连接窗共用；交互闭包持宿主实体） ----------
 
     /// 标题行：「目录 · 服务器名」+ 刷新按钮（重取当前目录清单）。
-    pub(crate) fn render_dir_title(&self, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
+    pub(crate) fn render_dir_title(host: Option<&Entity<Self>>, cx: &gpui::App) -> AnyElement {
+        let pal = crate::theme::current(cx);
         let mut row = div()
             .id("dir-title")
             .flex()
@@ -508,10 +458,14 @@ impl crate::app_ui::AppUi {
             .text_size(px(11.))
             .text_color(rgb(pal.dim))
             .child(div().child(crate::i18n::t(cx, crate::i18n::Tr::DirTitle)));
-        if let Some(tab) = self.active_live_tab() {
-            let name: String = tab.title.chars().take(18).collect();
-            row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
+        if let Some(host) = host {
+            let h = host.read(cx);
+            if matches!(h.kind, TabKind::Live { .. }) {
+                let name: String = h.title.chars().take(18).collect();
+                row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
+            }
         }
+        let this = host.map(|e| e.clone());
         row.child(div().flex_1())
             .child(
                 div()
@@ -525,32 +479,21 @@ impl crate::app_ui::AppUi {
                     .text_color(rgb(pal.dim))
                     .hover(|s| s.bg(pal.surface(pal.card)).text_color(rgb(pal.text)))
                     .child("↻")
-                    .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| {
-                        // 重取当前目录：清缓存后立即重建（根层回到「…」占位），
-                        // 清单由取数完成回调补上。
-                        if let Some(tab) = this.active_live_tab() {
-                            let id = tab.id;
-                            if let Some(st) = this.dir_data.get_mut(&id) {
-                                if let Some(cwd) = st.cwd.clone() {
-                                    st.cache.remove(&cwd);
-                                    this.dir_fetch(id, cwd, cx);
-                                    this.refresh_dir_tree(cx);
-                                }
-                            }
+                    .on_click(move |_ev: &ClickEvent, _w: &mut Window, cx: &mut gpui::App| {
+                        if let Some(this) = &this {
+                            this.update(cx, |h, cx| h.dir_refresh_current(cx));
                         }
-                        cx.notify();
-                    })),
+                    }),
             )
             .into_any_element()
     }
 
     /// 路径行：文件夹图标 + 当前目录（未知显示 —）。
-    pub(crate) fn render_dir_path(&self, _cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        let cwd = self
-            .active_live_tab()
-            .and_then(|t| self.dir_data.get(&t.id))
-            .and_then(|st| st.cwd.clone())
+    pub(crate) fn render_dir_path(host: Option<&Entity<Self>>, cx: &gpui::App) -> AnyElement {
+        let pal = crate::theme::current(cx);
+        let cwd = host
+            .map(|e| e.read(cx).dir.cwd.clone())
+            .flatten()
             .unwrap_or_else(|| "—".into());
         div()
             .id("dir-path")
@@ -584,12 +527,19 @@ impl crate::app_ui::AppUi {
     }
 
     /// 树区四态：未连接（引导）/ 已连接未知 cwd（等待）/ 取数失败（错误）/ 树。
-    /// `bottom` 为树区底部让位（传输区 + 分割条）。
-    pub(crate) fn render_dir_area(&self, bottom: f32, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        let live = self
-            .active_live_tab()
-            .and_then(|t| self.dir_data.get(&t.id).map(|st| (t.id, st)));
+    /// `bottom` 为树区底部让位（传输区 + 分割条）；`host = None` 或非 Live → 未连接引导。
+    pub(crate) fn render_dir_area(
+        host: Option<&Entity<Self>>,
+        bottom: f32,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        let pal = crate::theme::current(cx);
+        let h = host.map(|e| e.read(cx));
+        let live = match &h {
+            Some(r) => matches!(r.kind, TabKind::Live { .. }),
+            None => false,
+        };
+        let tree = h.as_ref().map(|r| r.dir_tree.clone());
         let area = div()
             .id("dir-area")
             .absolute()
@@ -610,20 +560,22 @@ impl crate::app_ui::AppUi {
                 )
                 .into_any_element()
         };
-        match live {
-            Some((_id, st)) => match (&st.cwd, &st.error) {
+        match h.as_ref().filter(|_| live) {
+            None => hint(area, pal.dim, crate::i18n::t(cx, crate::i18n::Tr::DirEmptyHint).into()),
+            Some(h) => match (&h.dir.cwd, &h.dir.error) {
                 (None, _) => hint(area, pal.dim, crate::i18n::t(cx, crate::i18n::Tr::DirNoInfo).into()),
                 (Some(_), Some(err)) => hint(area, pal.error, err.clone()),
-                (Some(_), None) => area.child(self.dir_tree.clone()).into_any_element(),
+                (Some(_), None) => area
+                    .child(tree.expect("live 宿主必有树实体"))
+                    .into_any_element(),
             },
-            None => {
-                hint(area, pal.dim, crate::i18n::t(cx, crate::i18n::Tr::DirEmptyHint).into())
-            }
         }
     }
+}
 
-    // ----- 树 / 传输区分割线 -----
+// ---------- 壳侧分割线（AppUi 扩展：传输区高度是壳的面板布局状态） ----------
 
+impl crate::app_ui::AppUi {
     /// 分割线拖拽：鼠标上移 → 传输区变高（与侧栏树/快捷栏同向）；
     /// 高度持久化，窗口过矮时按上限钳制（持久值不动，恢复窗口还原）。
     fn on_dir_splitter_drag(
@@ -684,7 +636,6 @@ impl crate::app_ui::AppUi {
             ))
             .into_any_element()
     }
-
 }
 
 /// 传输区（钉底）渲染在 transfer.rs（render_dir_transfer）。

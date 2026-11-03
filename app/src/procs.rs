@@ -27,9 +27,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{prelude::*, px, rgb, AnyElement, Context, CursorStyle, Div, MouseButton, Window, div};
+use gpui::{prelude::*, px, rgb, AnyElement, Context, CursorStyle, Div, Entity, MouseButton, MouseDownEvent, Window, div};
 
-use crate::app_ui::RightPage;
+use crate::host::{SessionHost, TabKind};
 use crate::theme::{self, PalFx};
 use ui_kit::pro::scroll_area::ScrollArea;
 
@@ -310,7 +310,7 @@ pub(crate) struct ProcState {
 }
 
 impl ProcState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             error: None,
             rows: Vec::new(),
@@ -594,37 +594,35 @@ pub(crate) fn procs_detail_max_h(win_h: f32) -> f32 {
 /// 防 on_drag_move 交叉触发）。
 pub(crate) struct ProcSplitDrag(pub(crate) Arc<Mutex<Option<(f32, f32)>>>);
 
-// ---------- 行为（AppUi 扩展） ----------
+// ---------- 行为（宿主扩展） ----------
 
-impl crate::app_ui::AppUi {
-    /// ticker / 页面切换入口：面板可见且活跃 tab 在线时触发一次探针
+impl SessionHost {
+    /// ticker / 页面切换入口：面板可见（interest.procs）且在线时触发一次探针
     /// （在飞或距上次发起 <4s 跳过）。
     pub(crate) fn maybe_probe_procs(&mut self, cx: &mut Context<Self>) {
-        if !self.right_open || self.right_page != RightPage::Processes {
+        if !self.interest.procs {
             return;
         }
-        let Some(tab) = self.active_live_tab() else { return };
-        let id = tab.id;
-        let st = self.proc_data.entry(id).or_insert_with(ProcState::new);
-        if st.probing {
+        if !matches!(self.kind, TabKind::Live { .. }) {
             return;
         }
-        if let Some(t0) = st.last_probe_at {
+        if self.proc.probing {
+            return;
+        }
+        if let Some(t0) = self.proc.last_probe_at {
             if t0.elapsed() < PROBE_MIN_INTERVAL {
                 return;
             }
         }
-        st.probing = true;
-        st.last_probe_at = Some(Instant::now());
-        self.procs_probe(id, cx);
+        self.proc.probing = true;
+        self.proc.last_probe_at = Some(Instant::now());
+        self.procs_probe(cx);
     }
 
     /// 后台跑探针；双拍差分入状态并刷新。
-    fn procs_probe(&mut self, tab_id: u64, cx: &mut Context<Self>) {
-        let Some(session) = self.live_session(tab_id) else {
-            if let Some(st) = self.proc_data.get_mut(&tab_id) {
-                st.probing = false;
-            }
+    fn procs_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.live_session() else {
+            self.proc.probing = false;
             return;
         };
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -644,16 +642,15 @@ impl crate::app_ui::AppUi {
                 Ok(Err(_)) => Err("timeout".into()),
                 Err(_) => Err("background task failed".into()),
             };
-            let _ = this.update(cx, |ui, cx| {
-                let Some(st) = ui.proc_data.get_mut(&tab_id) else { return };
-                st.probing = false;
+            let _ = this.update(cx, |h, cx| {
+                h.proc.probing = false;
                 match out {
-                    Ok(text) => st.ingest(parse_probe(&text)),
+                    Ok(text) => h.proc.ingest(parse_probe(&text)),
                     // 已有数据后偶发失败（超时/断连瞬间）保持旧值静默；
                     // 从未成功过才显示错误。
                     Err(e) => {
-                        if st.rows.is_empty() {
-                            st.error = Some(e);
+                        if h.proc.rows.is_empty() {
+                            h.proc.error = Some(e);
                         }
                     }
                 }
@@ -665,22 +662,53 @@ impl crate::app_ui::AppUi {
 
     /// 表头点击：切换排序（同列翻转 / 异列自然方向）并重排。
     pub(crate) fn procs_toggle_sort(&mut self, key: ProcSortKey, cx: &mut Context<Self>) {
-        let Some(id) = self.active_live_tab().map(|t| t.id) else { return };
-        let Some(st) = self.proc_data.get_mut(&id) else { return };
-        st.sort.toggle(key);
-        st.sort_rows();
+        self.proc.sort.toggle(key);
+        self.proc.sort_rows();
         cx.notify();
     }
 
     /// 列表行点击：选中进程（详情区展示）。
     pub(crate) fn procs_select(&mut self, pid: u32, cx: &mut Context<Self>) {
-        let Some(id) = self.active_live_tab().map(|t| t.id) else { return };
-        let Some(st) = self.proc_data.get_mut(&id) else { return };
-        if st.selected != Some(pid) {
-            st.selected = Some(pid);
+        if self.proc.selected != Some(pid) {
+            self.proc.selected = Some(pid);
             cx.notify();
         }
     }
+
+    /// 外部搜索选中进程（浏览器打开；查询词随界面语言；AI 识别为后续扩展）。
+    /// 搜索引擎是全局设置（主窗持有），经 main 弱引用读取。
+    pub(crate) fn procs_open_search(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.proc.selected else { return };
+        let Some(row) = self.proc.rows.iter().find(|r| r.pid == pid).cloned() else { return };
+        let base = row
+            .args
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(':');
+        if base.is_empty() {
+            return;
+        }
+        let loc = crate::i18n::current(cx);
+        let q = match loc {
+            crate::i18n::Locale::Zh => format!("linux {base} 进程 是什么"),
+            crate::i18n::Locale::En => format!("what is linux {base} process"),
+        };
+        let engine = self
+            .main
+            .upgrade()
+            .map(|m| m.read(cx).search_engine)
+            .unwrap_or_default();
+        open_web_search(engine, &q);
+    }
+}
+
+// ---------- 壳侧行为（AppUi 扩展） ----------
+
+impl crate::app_ui::AppUi {
 
     /// 详情区高度分割线拖拽：鼠标上移 → 详情区变高（与侧栏/目录页分割线同向）；
     /// 高度持久化，窗口过矮时按上限钳制（持久值不动，恢复窗口还原）。
@@ -707,30 +735,6 @@ impl crate::app_ui::AppUi {
         }
     }
 
-    /// 外部搜索选中进程（浏览器打开；查询词随界面语言；AI 识别为后续扩展）。
-    pub(crate) fn procs_open_search(&mut self, _cx: &mut Context<Self>) {
-        let Some(st) = self.active_live_tab().and_then(|t| self.proc_data.get(&t.id)) else { return };
-        let Some(pid) = st.selected else { return };
-        let Some(row) = st.rows.iter().find(|r| r.pid == pid) else { return };
-        let base = row
-            .args
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(':');
-        if base.is_empty() {
-            return;
-        }
-        let q = match self.loc {
-            crate::i18n::Locale::Zh => format!("linux {base} 进程 是什么"),
-            crate::i18n::Locale::En => format!("what is linux {base} process"),
-        };
-        open_web_search(self.search_engine, &q);
-    }
-
     /// 设置窗回调：切换外部搜索引擎（写库 + 内存态；搜索按需读取）。
     pub(crate) fn set_search_engine(&mut self, e: SearchEngine, cx: &mut Context<Self>) {
         if self.search_engine != e {
@@ -746,6 +750,7 @@ impl crate::app_ui::AppUi {
     /// 进程详细钉底 + 宽度拖柄）。
     pub(crate) fn render_procs_panel(&self, win_h: f32, cx: &Context<Self>) -> AnyElement {
         let pal = self.theme();
+        let host = self.active_host(cx);
         // 窗口过矮时钳生效值（持久值不动）。
         let detail_h = self.procs_detail_h.min(procs_detail_max_h(win_h));
         div()
@@ -760,197 +765,13 @@ impl crate::app_ui::AppUi {
             .border_l_1()
             .border_color(rgb(pal.divider()))
             .overflow_hidden()
-            .child(self.render_procs_title(cx))
-            .child(self.render_procs_header(cx))
-            .child(self.render_procs_area(win_h, detail_h, cx))
+            .child(SessionHost::render_procs_title(host.as_ref(), cx))
+            .child(SessionHost::render_procs_header(host.as_ref(), cx))
+            .child(SessionHost::render_procs_area(host.as_ref(), win_h, detail_h, self.right_w, cx))
             .child(self.render_procs_splitter(detail_h, cx))
-            .child(self.render_procs_detail(detail_h, cx))
+            .child(SessionHost::render_procs_detail(host.as_ref(), detail_h, self.right_w, cx))
             .child(self.render_right_width_handle(cx))
             .into_any_element()
-    }
-
-    /// 标题行：「进程 · 服务器名」。
-    fn render_procs_title(&self, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        let mut row = div()
-            .id("procs-title")
-            .flex()
-            .items_center()
-            .h(px(crate::dir_panel::DIR_TITLE_H))
-            .px_3()
-            .flex_none()
-            .text_size(px(11.))
-            .text_color(rgb(pal.dim))
-            .child(div().child(crate::i18n::t(cx, crate::i18n::Tr::ProcTitle)));
-        if let Some(tab) = self.active_live_tab() {
-            let name: String = tab.title.chars().take(18).collect();
-            row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
-        }
-        row.into_any_element()
-    }
-
-    /// 排序表头：每列可点击（当前列亮色 + ▾/▴ 方向标），列宽与数据行共用
-    /// 常量保证纵向对齐。
-    fn render_procs_header(&self, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        let sort = self
-            .active_live_tab()
-            .and_then(|t| self.proc_data.get(&t.id))
-            .map(|st| st.sort)
-            .unwrap_or_default();
-        div()
-            .id("procs-header")
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .h(px(HDR_H))
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(pal.divider()))
-            .child(header_col(
-                sort,
-                ProcSortKey::Pid,
-                crate::i18n::Tr::ProcColPid,
-                Some(COL_PID),
-                false,
-                &pal,
-                cx,
-            ))
-            .child(header_col(
-                sort,
-                ProcSortKey::Cpu,
-                crate::i18n::Tr::ProcColCpu,
-                Some(COL_CPU),
-                true,
-                &pal,
-                cx,
-            ))
-            .child(header_col(
-                sort,
-                ProcSortKey::Mem,
-                crate::i18n::Tr::ProcColMem,
-                Some(COL_MEM),
-                true,
-                &pal,
-                cx,
-            ))
-            .child(header_col(
-                sort,
-                ProcSortKey::Rss,
-                crate::i18n::Tr::ProcColRss,
-                Some(COL_RSS),
-                true,
-                &pal,
-                cx,
-            ))
-            .child(header_col(
-                sort,
-                ProcSortKey::Cmd,
-                crate::i18n::Tr::ProcColCmd,
-                None,
-                false,
-                &pal,
-                cx,
-            ))
-            .into_any_element()
-    }
-
-    /// 列表区（上区）：四态（未连接 / 首探失败 / 首探在飞 / 虚拟滚动列表），
-    /// 底部让位分割线 + 详情区。
-    fn render_procs_area(&self, win_h: f32, detail_h: f32, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
-        let vp_h = (win_h - crate::dir_panel::DIR_TITLE_H - HDR_H - DETAIL_SPLIT_H - detail_h)
-            .max(0.);
-        let area = div()
-            .id("procs-area")
-            .absolute()
-            .top(px(crate::dir_panel::DIR_TITLE_H + HDR_H))
-            .bottom(px(DETAIL_SPLIT_H + detail_h))
-            .left_0()
-            .right_0();
-        let live = self
-            .active_live_tab()
-            .and_then(|t| self.proc_data.get(&t.id).map(|st| (t.id, st)));
-        let hint = |el: gpui::Stateful<gpui::Div>, color: u32, text: String| {
-            el.flex()
-                .items_center()
-                .justify_center()
-                .child(div().px_3().text_size(px(11.)).text_color(rgb(color)).child(text))
-                .into_any_element()
-        };
-        match live {
-            None => hint(
-                area,
-                pal.dim,
-                crate::i18n::t(cx, crate::i18n::Tr::ProcEmptyHint).into(),
-            ),
-            Some((_, st)) if st.rows.is_empty() && st.error.is_some() => {
-                hint(area, pal.error, st.error.clone().unwrap_or_default())
-            }
-            Some((_, st)) if st.rows.is_empty() => hint(
-                area,
-                pal.dim,
-                crate::i18n::t(cx, crate::i18n::Tr::ProcNoData).into(),
-            ),
-            Some((_, st)) => {
-                // —— 虚拟滚动窗口：只渲染可视行（顶部 spacer 撑偏移）——
-                let content_h = st.rows.len() as f32 * ROW_H;
-                let max_y = (content_h - vp_h).max(0.);
-                let off = self.procs_scroll_y.clamp(0., max_y);
-                let first = (off / ROW_H) as usize;
-                let vis = ((vp_h / ROW_H).ceil() as usize).max(1) + 1;
-                let last = (first + vis).min(st.rows.len());
-                let content_w = (self.right_w - 14.).max(120.);
-                let rows_el = div()
-                    .id("procs-rows")
-                    .w(px(content_w))
-                    .h(px(vp_h))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    // 顶部 spacer = first 行被滚出视口后的**残余**高度
-                    //（first×ROW_H − off ∈ [0, ROW_H)），使行 i 落在
-                    // y = i×ROW_H − off——内容随偏移整体上移；若写成
-                    // first×ROW_H，行 i 恒在 y = i×ROW_H，滚动时只见
-                    // 顶部变空白、行不上移。
-                    .child(div().flex_none().h(px((first as f32 * ROW_H - off).max(0.))))
-                    .children(
-                        st.rows[first..last]
-                            .iter()
-                            .enumerate()
-                            .map(|(i, r)| proc_row(r, first + i, st.selected == Some(r.pid), &pal, cx)),
-                    );
-                // 回调里改 AppUi 自管偏移并 notify（TextArea 虚拟模式同款链路）。
-                let entity = cx.entity();
-                let entity2 = cx.entity();
-                area.child(
-                    ScrollArea::virtual_y(
-                        self.procs_scroll.clone(),
-                        rows_el,
-                        off,
-                        max_y,
-                        vp_h,
-                        vp_h,
-                        move |top, _w, cx| {
-                            entity.update(cx, |a, cx| {
-                                a.procs_scroll_y = top.clamp(0., max_y);
-                                cx.notify();
-                            });
-                        },
-                    )
-                    .on_scroll_delta(move |dy, _w, cx| {
-                        // gpui 约定 dy 正值=向内容顶部；正偏移=滚入内容 → 反号。
-                        entity2.update(cx, |a, cx| {
-                            a.procs_scroll_y = (a.procs_scroll_y - dy).clamp(0., max_y);
-                            cx.notify();
-                        });
-                    })
-                    .theme(pal.kit()),
-                )
-                .into_any_element()
-            }
-        }
     }
 
     /// 分割线（钉在详情区顶缘；拖拽调列表/详情两区高度）。
@@ -972,7 +793,7 @@ impl crate::app_ui::AppUi {
             .hover(|s| s.bg(rgb(pal.border)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &gpui::MouseDownEvent, _w, _cx| {
+                cx.listener(|this, ev: &MouseDownEvent, _w, _cx| {
                     let y: f32 = ev.position.y.into();
                     *this.procs_split_drag.lock().expect("procs split drag lock") =
                         Some((y, this.procs_detail_h));
@@ -988,17 +809,238 @@ impl crate::app_ui::AppUi {
             ))
             .into_any_element()
     }
+}
+
+// ---------- 内容渲染（宿主关联函数：主窗与连接窗共用） ----------
+
+impl SessionHost {
+    /// 标题行：「进程 · 服务器名」。
+    pub(crate) fn render_procs_title(host: Option<&Entity<Self>>, cx: &gpui::App) -> AnyElement {
+        let pal = theme::current(cx);
+        let mut row = div()
+            .id("procs-title")
+            .flex()
+            .items_center()
+            .h(px(crate::dir_panel::DIR_TITLE_H))
+            .px_3()
+            .flex_none()
+            .text_size(px(11.))
+            .text_color(rgb(pal.dim))
+            .child(div().child(crate::i18n::t(cx, crate::i18n::Tr::ProcTitle)));
+        if let Some(h) = host {
+            let h = h.read(cx);
+            if matches!(h.kind, TabKind::Live { .. }) {
+                let name: String = h.title.chars().take(18).collect();
+                row = row.child(div().text_color(rgb(pal.muted)).child(format!(" · {name}")));
+            }
+        }
+        row.into_any_element()
+    }
+
+    /// 排序表头：每列可点击（当前列亮色 + ▾/▴ 方向标），列宽与数据行共用
+    /// 常量保证纵向对齐。
+    pub(crate) fn render_procs_header(host: Option<&Entity<Self>>, cx: &gpui::App) -> AnyElement {
+        let pal = theme::current(cx);
+        let sort = match host.map(|e| e.read(cx)) {
+            Some(h) if matches!(h.kind, TabKind::Live { .. }) => h.proc.sort,
+            _ => ProcSort::default(),
+        };
+        div()
+            .id("procs-header")
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(HDR_H))
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(pal.divider()))
+            .child(header_col(
+                host,
+                sort,
+                ProcSortKey::Pid,
+                crate::i18n::Tr::ProcColPid,
+                Some(COL_PID),
+                false,
+                &pal,
+                cx,
+            ))
+            .child(header_col(
+                host,
+                sort,
+                ProcSortKey::Cpu,
+                crate::i18n::Tr::ProcColCpu,
+                Some(COL_CPU),
+                true,
+                &pal,
+                cx,
+            ))
+            .child(header_col(
+                host,
+                sort,
+                ProcSortKey::Mem,
+                crate::i18n::Tr::ProcColMem,
+                Some(COL_MEM),
+                true,
+                &pal,
+                cx,
+            ))
+            .child(header_col(
+                host,
+                sort,
+                ProcSortKey::Rss,
+                crate::i18n::Tr::ProcColRss,
+                Some(COL_RSS),
+                true,
+                &pal,
+                cx,
+            ))
+            .child(header_col(
+                host,
+                sort,
+                ProcSortKey::Cmd,
+                crate::i18n::Tr::ProcColCmd,
+                None,
+                false,
+                &pal,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// 列表区（上区）：四态（未连接 / 首探失败 / 首探在飞 / 虚拟滚动列表），
+    /// 底部让位分割线 + 详情区。
+    pub(crate) fn render_procs_area(
+        host: Option<&Entity<Self>>,
+        win_h: f32,
+        detail_h: f32,
+        right_w: f32,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        let pal = theme::current(cx);
+        let host_entity = host.map(|e| e.clone());
+        let vp_h = (win_h - crate::dir_panel::DIR_TITLE_H - HDR_H - DETAIL_SPLIT_H - detail_h)
+            .max(0.);
+        let area = div()
+            .id("procs-area")
+            .absolute()
+            .top(px(crate::dir_panel::DIR_TITLE_H + HDR_H))
+            .bottom(px(DETAIL_SPLIT_H + detail_h))
+            .left_0()
+            .right_0();
+        let hint = |el: gpui::Stateful<gpui::Div>, color: u32, text: String| {
+            el.flex()
+                .items_center()
+                .justify_center()
+                .child(div().px_3().text_size(px(11.)).text_color(rgb(color)).child(text))
+                .into_any_element()
+        };
+        // 打包借用：live 态下取 (状态, 滚动实体, 偏移)，避免跨闭包借用 cx。
+        let live_state = match host.map(|e| e.read(cx)) {
+            Some(h) if matches!(h.kind, TabKind::Live { .. }) => {
+                Some((&h.proc, h.procs_scroll.clone(), h.procs_scroll_y))
+            }
+            _ => None,
+        };
+        match live_state {
+            None => hint(
+                area,
+                pal.dim,
+                crate::i18n::t(cx, crate::i18n::Tr::ProcEmptyHint).into(),
+            ),
+            Some((st, _, _)) if st.rows.is_empty() && st.error.is_some() => {
+                hint(area, pal.error, st.error.clone().unwrap_or_default())
+            }
+            Some((st, _, _)) if st.rows.is_empty() => hint(
+                area,
+                pal.dim,
+                crate::i18n::t(cx, crate::i18n::Tr::ProcNoData).into(),
+            ),
+            Some((st, scroll, scroll_y)) => {
+                // —— 虚拟滚动窗口：只渲染可视行（顶部 spacer 撑偏移）——
+                let content_h = st.rows.len() as f32 * ROW_H;
+                let max_y = (content_h - vp_h).max(0.);
+                let off = scroll_y.clamp(0., max_y);
+                let first = (off / ROW_H) as usize;
+                let vis = ((vp_h / ROW_H).ceil() as usize).max(1) + 1;
+                let last = (first + vis).min(st.rows.len());
+                let content_w = (right_w - 14.).max(120.);
+                let rows_el = div()
+                    .id("procs-rows")
+                    .w(px(content_w))
+                    .h(px(vp_h))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    // 顶部 spacer = first 行被滚出视口后的**残余**高度
+                    //（first×ROW_H − off ∈ [0, ROW_H)），使行 i 落在
+                    // y = i×ROW_H − off——内容随偏移整体上移；若写成
+                    // first×ROW_H，行 i 恒在 y = i×ROW_H，滚动时只见
+                    // 顶部变空白、行不上移。
+                    .child(div().flex_none().h(px((first as f32 * ROW_H - off).max(0.))))
+                    .children(
+                        st.rows[first..last]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                let host = host.expect("live 分支必有宿主");
+                                proc_row(host, r, first + i, st.selected == Some(r.pid), &pal)
+                            }),
+                    );
+                // 回调里改宿主自管偏移并 notify（TextArea 虚拟模式同款链路）。
+                let this = host_entity.clone().expect("live 分支必有宿主");
+                let this2 = this.clone();
+                area.child(
+                    ScrollArea::virtual_y(
+                        scroll,
+                        rows_el,
+                        off,
+                        max_y,
+                        vp_h,
+                        vp_h,
+                        move |top, _w, cx| {
+                            this.update(cx, |h, cx| {
+                                h.procs_scroll_y = top.clamp(0., max_y);
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .on_scroll_delta(move |dy, _w, cx| {
+                        // gpui 约定 dy 正值=向内容顶部；正偏移=滚入内容 → 反号。
+                        this2.update(cx, |h, cx| {
+                            h.procs_scroll_y = (h.procs_scroll_y - dy).clamp(0., max_y);
+                            cx.notify();
+                        });
+                    })
+                    .theme(pal.kit()),
+                )
+                .into_any_element()
+            }
+        }
+    }
 
     /// 进程详细（钉底）：未选中=提示；选中=完整字段 + 命令行 + 作用判断 +
     /// 外部搜索按钮（标题栏 tools 位）。内容超高走真实滚动。
-    fn render_procs_detail(&self, detail_h: f32, cx: &Context<Self>) -> AnyElement {
-        let pal = self.theme();
+    pub(crate) fn render_procs_detail(
+        host: Option<&Entity<Self>>,
+        detail_h: f32,
+        right_w: f32,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        let pal = theme::current(cx);
         let kit = pal.kit();
-        let selected = self
-            .active_live_tab()
-            .and_then(|t| self.proc_data.get(&t.id))
-            .and_then(|st| st.selected.and_then(|pid| st.rows.iter().find(|r| r.pid == pid).cloned()));
+        let loc = crate::i18n::current(cx);
+        let (selected, detail_scroll) = match host.map(|e| e.read(cx)) {
+            Some(h) if matches!(h.kind, TabKind::Live { .. }) => (
+                h.proc
+                    .selected
+                    .and_then(|pid| h.proc.rows.iter().find(|r| r.pid == pid).cloned()),
+                Some(h.procs_detail_scroll.clone()),
+            ),
+            _ => (None, None),
+        };
         // 标题行：icon + 「进程详细」 + 搜索按钮（选中时可用）。
+        let search_host = host.map(|e| e.clone());
         let head = div()
             .id("procs-detail-head")
             .flex()
@@ -1027,9 +1069,12 @@ impl crate::app_ui::AppUi {
                     // svg 必须显式着色（父级 text_color 继承不进 svg）。
                     .child(crate::app_ui::svg_icon(crate::icons::SEARCH, 11., pal.muted))
                     .when(selected.is_some(), |d| {
-                        d.on_click(cx.listener(|this, _ev: &gpui::ClickEvent, _w, cx| {
-                            this.procs_open_search(cx);
-                        }))
+                        let this = search_host.clone();
+                        d.on_click(move |_ev: &gpui::ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+                            if let Some(h) = &this {
+                                h.update(cx, |h, cx| h.procs_open_search(cx));
+                            }
+                        })
                         .tooltip(move |_, cx| {
                             ui_kit::base::tooltip::tip(
                                 crate::i18n::t(cx, crate::i18n::Tr::ProcSearchTip),
@@ -1056,7 +1101,7 @@ impl crate::app_ui::AppUi {
             Some(r) => {
                 let content = div()
                     .id("procs-detail-body")
-                    .w(px((self.right_w - 14.).max(120.)))
+                    .w(px((right_w - 14.).max(120.)))
                     .py_1()
                     .pl_1()
                     .pr(px(2.))
@@ -1076,7 +1121,7 @@ impl crate::app_ui::AppUi {
                         r.user.clone().unwrap_or_else(|| "—".into()),
                         &pal,
                     ))
-                    .child(detail_row(cx, crate::i18n::Tr::ProcDStat, stat_word(self.loc, &r.stat), &pal))
+                    .child(detail_row(cx, crate::i18n::Tr::ProcDStat, stat_word(loc, &r.stat), &pal))
                     .child(detail_row(
                         cx,
                         crate::i18n::Tr::ProcDThreads,
@@ -1087,7 +1132,7 @@ impl crate::app_ui::AppUi {
                         cx,
                         crate::i18n::Tr::ProcDElapsed,
                         r.elapsed_s
-                            .map(|s| crate::sysinfo::fmt_uptime(self.loc, s))
+                            .map(|s| crate::sysinfo::fmt_uptime(loc, s))
                             .unwrap_or_else(|| "—".into()),
                         &pal,
                     ))
@@ -1096,7 +1141,7 @@ impl crate::app_ui::AppUi {
                         crate::i18n::Tr::ProcDCpu,
                         {
                             let suffix = crate::i18n::tl(
-                                self.loc,
+                                loc,
                                 if r.cpu_instant {
                                     crate::i18n::Tr::ProcCpuInstantSuffix
                                 } else {
@@ -1117,8 +1162,8 @@ impl crate::app_ui::AppUi {
                     .child(detail_row(
                         cx,
                         crate::i18n::Tr::ProcDKind,
-                        proc_kind(self.loc, &r.args)
-                            .unwrap_or_else(|| crate::i18n::tl(self.loc, crate::i18n::Tr::PkUnknown).into()),
+                        proc_kind(loc, &r.args)
+                            .unwrap_or_else(|| crate::i18n::tl(loc, crate::i18n::Tr::PkUnknown).into()),
                         &pal,
                     ))
                     // 命令行：完整不截断（换行展示）。
@@ -1144,10 +1189,12 @@ impl crate::app_ui::AppUi {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        ScrollArea::new(self.procs_detail_scroll.clone(), content)
-                            .theme(pal.kit()),
-                    )
+                    .map(|d| match detail_scroll {
+                        Some(scroll) => d.child(
+                            ScrollArea::new(scroll, content).theme(pal.kit()),
+                        ),
+                        None => d,
+                    })
                     .into_any_element()
             }
         };
@@ -1187,13 +1234,14 @@ const ARGS_MAX_CHARS: usize = 160;
 /// 表头单元格：当前排序列亮色 + ▾/▴；hover 提亮；点击切换排序。
 /// `width = None` 为弹性命令列。
 fn header_col(
+    host: Option<&Entity<SessionHost>>,
     sort: ProcSort,
     key: ProcSortKey,
     label: crate::i18n::Tr,
     width: Option<f32>,
     right: bool,
     pal: &PalFx,
-    cx: &Context<crate::app_ui::AppUi>,
+    cx: &gpui::App,
 ) -> AnyElement {
     let active = sort.key == key;
     let arrow = if active {
@@ -1205,6 +1253,7 @@ fn header_col(
     } else {
         ""
     };
+    let this = host.map(|e| e.clone());
     let mut d = div()
         .id(("procs-h", key as usize))
         .flex()
@@ -1213,9 +1262,11 @@ fn header_col(
         .text_size(px(10.))
         .text_color(rgb(if active { pal.muted } else { pal.dim }))
         .hover(|s| s.text_color(rgb(pal.text)))
-        .on_click(cx.listener(move |this, _ev: &gpui::ClickEvent, _w, cx| {
-            this.procs_toggle_sort(key, cx);
-        }))
+        .on_click(move |_ev: &gpui::ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+            if let Some(h) = &this {
+                h.update(cx, |h, cx| h.procs_toggle_sort(key, cx));
+            }
+        })
         .child(format!("{}{}", crate::i18n::t(cx, label), arrow));
     d = match width {
         Some(w) => d.w(px(w)),
@@ -1230,11 +1281,11 @@ fn header_col(
 /// 数据行：固定列与表头同宽同对齐；CPU% 按占用分级着色；命令列弹性截断；
 /// 点击选中（详情区展示），选中行底色高亮。`idx` 为绝对行号。
 fn proc_row(
+    host: &Entity<SessionHost>,
     r: &ProcRow,
     idx: usize,
     selected: bool,
     pal: &PalFx,
-    cx: &Context<crate::app_ui::AppUi>,
 ) -> AnyElement {
     let cpu_color = if r.cpu_pct >= 90. {
         pal.error
@@ -1245,6 +1296,7 @@ fn proc_row(
     };
     let args: String = r.args.chars().take(ARGS_MAX_CHARS).collect();
     let pid = r.pid;
+    let this = host.clone();
     let mut d = div()
         .id(("procs-row", idx))
         .flex()
@@ -1256,9 +1308,9 @@ fn proc_row(
         .flex_none()
         .text_size(px(10.5))
         .hover(|s| s.bg(rgb(pal.border)))
-        .on_click(cx.listener(move |this, _ev: &gpui::ClickEvent, _w, cx| {
-            this.procs_select(pid, cx);
-        }))
+        .on_click(move |_ev: &gpui::ClickEvent, _w: &mut gpui::Window, cx: &mut gpui::App| {
+            this.update(cx, |h, cx| h.procs_select(pid, cx));
+        })
         .child(
             div()
                 .w(px(COL_PID))
