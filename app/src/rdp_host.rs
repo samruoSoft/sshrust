@@ -47,6 +47,9 @@ pub(crate) struct RdpHost {
     pub(crate) title: String,
     pub(crate) icon: Option<String>,
     pub(crate) kind: RdpKind,
+    /// 连接参数的持久快照（去重键/在线判定用；Live 态引擎持有原始参数，
+    /// 早期 params() 在 Live 返回空导致同主机重复开会话，见 conn key 链）。
+    pub(crate) params: RdpParams,
     /// 连接过程日志：(距发起毫秒, 阶段)。
     pub(crate) connect_log: Vec<(u32, RdpStep)>,
 }
@@ -65,7 +68,8 @@ impl RdpHost {
             id,
             title,
             icon,
-            kind: RdpKind::Connecting { params },
+            kind: RdpKind::Connecting { params: params.clone() },
+            params,
             connect_log: Vec::new(),
         };
         this.connect(cx);
@@ -164,19 +168,7 @@ impl RdpHost {
     }
 
     pub(crate) fn params(&self) -> RdpParams {
-        match &self.kind {
-            RdpKind::Connecting { params } | RdpKind::Failed { params, .. } => params.clone(),
-            RdpKind::Live { .. } => {
-                // Live 后参数不可达（引擎持有）；宿主语义上不需要——去重键由
-                // 壳侧快照维护。
-                RdpParams {
-                    host: String::new(),
-                    port: 0,
-                    username: String::new(),
-                    password: String::new(),
-                }
-            }
-        }
+        self.params.clone()
     }
 
     /// 状态圆点色（tab 条复用 SessionHost 同款语义）。
