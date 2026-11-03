@@ -564,14 +564,24 @@ impl crate::app_ui::AppUi {
         } else {
             node.icon.clone()
         };
-        match server_params(&self.db, &data) {
-            Some(params) => self.open_connecting_tab(title, params, Some(icon), cx),
-            None => {
-                // 缺口令/密钥：打开表单窗口补齐（编辑态，保存即更新该节点）。
-                let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
-                let load = Some((id, node_name, data, node.icon.clone()));
-                self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
-            }
+        match data.protocol {
+            crate::db::Protocol::Ssh => match server_params(&self.db, &data) {
+                Some(params) => self.open_connecting_tab(title, params, Some(icon), cx),
+                None => {
+                    // 缺口令/密钥：打开表单窗口补齐（编辑态，保存即更新该节点）。
+                    let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
+                    let load = Some((id, node_name, data, node.icon.clone()));
+                    self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
+                }
+            },
+            crate::db::Protocol::Rdp => match rdp_params(&data) {
+                Some(params) => self.open_connecting_rdp(title, params, Some(icon), cx),
+                None => {
+                    let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
+                    let load = Some((id, node_name, data, node.icon.clone()));
+                    self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
+                }
+            },
         }
     }
 
@@ -586,13 +596,26 @@ impl crate::app_ui::AppUi {
         } else {
             node.icon.clone()
         };
-        match server_params(&self.db, &data) {
-            Some(params) => self.open_connecting_window(title, params, Some(icon), cx),
-            None => {
-                let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
-                let load = Some((id, node_name, data, node.icon.clone()));
-                self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
-            }
+        match data.protocol {
+            crate::db::Protocol::Ssh => match server_params(&self.db, &data) {
+                Some(params) => self.open_connecting_window(title, params, Some(icon), cx),
+                None => {
+                    let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
+                    let load = Some((id, node_name, data, node.icon.clone()));
+                    self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
+                }
+            },
+            crate::db::Protocol::Rdp => match rdp_params(&data) {
+                Some(params) => {
+                    // RDP 直连成窗：桌面即内容，无面板数据面。
+                    self.open_connecting_rdp_window(title, params, Some(icon), cx);
+                }
+                None => {
+                    let msg = crate::i18n::t(cx, crate::i18n::Tr::NeedCredential).to_string();
+                    let load = Some((id, node_name, data, node.icon.clone()));
+                    self.open_server_form(ROOT_SERVERS, load, Some(msg), cx);
+                }
+            },
         }
     }
 
@@ -1046,6 +1069,20 @@ fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
 
 /// 服务器数据 → 连接参数；口令/密钥缺失时返回 None 由调用方处理。
 /// iroh 模式的 relay/令牌取全局设置（设置 › 通用 › 网络）。
+/// RDP 节点 → 连接参数（密码缺失 = None，走表单补齐）。
+pub(crate) fn rdp_params(data: &ServerData) -> Option<crate::rdp::RdpParams> {
+    let password = match &data.auth {
+        StoredAuth::Password(Some(pw)) => pw.clone(),
+        _ => return None,
+    };
+    Some(crate::rdp::RdpParams {
+        host: data.host.clone(),
+        port: if data.port == 0 { 3389 } else { data.port },
+        username: data.username.clone(),
+        password,
+    })
+}
+
 pub(crate) fn server_params(db: &crate::db::Db, data: &ServerData) -> Option<ConnectParams> {
     let auth = match &data.auth {
         StoredAuth::Password(Some(pw)) => AuthMethod::Password(pw.clone()),

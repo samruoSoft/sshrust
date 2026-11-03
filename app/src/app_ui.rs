@@ -1168,6 +1168,27 @@ impl AppUi {
         cx.notify();
     }
 
+    /// RDP「在独立窗口中连接」：建宿主后直接开连接窗（桌面即内容）。
+    pub(crate) fn open_connecting_rdp_window(
+        &mut self,
+        title: String,
+        params: crate::rdp::RdpParams,
+        icon: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.activate_existing(&conn_key_rdp(&params), cx) {
+            return;
+        }
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let host = cx.new(|cx| crate::rdp_host::RdpHost::new(tab_id, title, icon, params, cx));
+        let any = AnyHost::Rdp(host);
+        self.link_host(&any, cx);
+        self.open_conn_window(any, cx);
+        self.refresh_tree(cx);
+        cx.notify();
+    }
+
     /// 打开承载宿主的连接窗并登记（弹出/直连共用；移动语义：宿主不在主窗 tabs）。
     fn open_conn_window(&mut self, host: AnyHost, cx: &mut Context<Self>) {
         let id = host.id(cx);
