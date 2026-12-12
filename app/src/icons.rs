@@ -75,6 +75,12 @@ pub const SEARCH: &str = "search";
 pub const DOWNLOAD: &str = "download";
 /// 传输完成标记。
 pub const CHECK: &str = "check";
+/// 安全面板（右面板安全页工具 + 概览卡）。
+pub const SHIELD: &str = "shield";
+/// 安全面板·SSH 防护卡。
+pub const LOCK: &str = "lock";
+/// 安全面板·安全配置卡。
+pub const KEY: &str = "key";
 
 /// 按节点名称猜测图标（中英文关键词，先命中先用）。
 /// 空名/无命中回落到 fallback。

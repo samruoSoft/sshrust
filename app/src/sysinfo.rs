@@ -19,6 +19,7 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 use gpui::{point, prelude::*, px, rgb, AnyElement, App, Bounds, Context, Entity, Hsla, Pixels, div};
+use sshrust_core::ConnectParams;
 
 use crate::host::{SessionHost, TabKind};
 use crate::icons;
@@ -510,6 +511,7 @@ impl SessionHost {
             self.sys.probing = false;
             return;
         };
+        let main = self.main.clone();
         cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let ran = crate::RUNTIME
                 .get()
@@ -527,7 +529,7 @@ impl SessionHost {
                 Ok(Err(_)) => Err("timeout".into()),
                 Err(_) => Err("background task failed".into()),
             };
-            let _ = this.update(cx, |h, cx| {
+            let spec = this.update(cx, |h, cx| {
                 let now = Instant::now();
                 h.sys.probing = false;
                 match out {
@@ -540,36 +542,38 @@ impl SessionHost {
                         }
                     }
                 }
-                // 机器配置摘要（2C 4G 60G）捕获入 db（变化才写，树行徽章展示）。
-                h.push_spec(cx);
                 cx.notify();
+                h.spec_to_push()
             });
+            // 机器配置摘要（2C 4G 60G）捕获入 db（变化才写，树行徽章展示）。
+            // 回写**须在宿主租约之外**：主窗侧 apply_server_spec → refresh_tree
+            // → active_host 会回读本宿主，放进上面的 update 闭包即租约重入 panic
+            //（库里摘要与探针结果不一致时必崩：新服务器首连、编辑保存清过摘要）。
+            if let Ok(Some((params, spec))) = spec
+                && let Some(main) = main.upgrade()
+            {
+                let _ = main.update(cx, |ui, cx| ui.apply_server_spec(&params, &spec, cx));
+            }
         })
         .detach();
     }
 
-    /// 机器配置摘要（"2C 4G 60G"）写回服务器节点（经主窗：DB 连接 + 侧栏树刷新；
-    /// 与库内值一致时主窗侧跳过）。
-    fn push_spec(&self, cx: &mut Context<Self>) {
-        let Some((cores, mem_total, disk_total)) = self
+    /// 待回写的机器配置摘要（"2C 4G 60G"）与连接参数；任一数据未就绪返回 None。
+    /// 只取数不落库——落库经主窗（DB 连接归 AppUi），调用方须在宿主租约之外做。
+    fn spec_to_push(&self) -> Option<(ConnectParams, String)> {
+        let (cores, mem_total, disk_total) = self
             .sys
             .stat
             .as_ref()
             .zip(self.sys.live.as_ref())
-            .map(|(s, l)| (s.cores, l.mem_total, l.disk_total))
-        else {
-            return;
-        };
+            .map(|(s, l)| (s.cores, l.mem_total, l.disk_total))?;
         // 按 1000 进制（GB）取整：与硬件标称一致（df/meminfo 的 GiB 换算会偏小）。
         let gb = |b: u64| (b as f64 / 1e9).round() as u64;
         let spec = format!("{}C {}G {}G", cores.max(1), gb(mem_total), gb(disk_total));
-        let params = match &self.kind {
-            TabKind::Live { session, .. } => session.params.clone(),
-            _ => return,
+        let TabKind::Live { session, .. } = &self.kind else {
+            return None;
         };
-        if let Some(main) = self.main.upgrade() {
-            main.update(cx, |ui, cx| ui.apply_server_spec(&params, &spec, cx));
-        }
+        Some((session.params.clone(), spec))
     }
 
     // ---------- 内容渲染（关联函数：主窗与连接窗共用） ----------

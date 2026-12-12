@@ -1425,6 +1425,213 @@ mod flow_tests {
         assert!(renamed, "目录表单保存应就地改名且不动 parent");
     }
 
+    /// 服务器表单编辑保存不得丢机器配置摘要（回归：曾无条件清空 spec——
+    /// 树行徽章消失，且连着的会话下一次探针即触发摘要回写）；地址变了才清。
+    #[gpui::test]
+    fn server_form_edit_keeps_spec(cx: &mut TestAppContext) {
+        sandbox_home();
+        let (ui, cx) = cx.add_window_view(|_w, cx| AppUi::new(cx));
+        cx.run_until_parked();
+
+        let sid = cx.update(|_w, app| {
+            ui.update(app, |u, _| {
+                u.db.insert(NewNode {
+                    parent: ROOT_SERVERS,
+                    name: "TS".into(),
+                    kind: NodeKind::Server(ServerData {
+                        host: "1.2.3.4".into(),
+                        port: 22,
+                        username: "u".into(),
+                        auth: StoredAuth::Password(None),
+                        mode: crate::db::ConnectMode::Ip,
+                        iroh_relay: String::new(),
+                        iroh_token: String::new(),
+                        spec: "2C 4G 60G".into(),
+                        protocol: Default::default(),
+                    }),
+                })
+                .id
+            })
+        });
+        let form = |host: &str| crate::form_service_edit::ServerFormOutput {
+            editing: Some(sid),
+            parent: ROOT_SERVERS,
+            icon: None,
+            name: "TS".into(),
+            host: host.into(),
+            port: 22,
+            username: "u2".into(),
+            auth: StoredAuth::Password(Some("pw".into())),
+            mode: crate::db::ConnectMode::Ip,
+            protocol: Default::default(),
+        };
+        let spec_of = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_w, app| {
+                ui.update(app, |u, _| {
+                    match u.db.node(sid).map(|n| &n.kind) {
+                        Some(NodeKind::Server(d)) => d.spec.clone(),
+                        _ => "?".into(),
+                    }
+                })
+            })
+        };
+
+        // 改用户名/密码（地址未变）：摘要保留。
+        cx.update(|_w, app| ui.update(app, |u, cx| u.persist_server_form(form("1.2.3.4"), cx)));
+        assert_eq!(spec_of(cx), "2C 4G 60G", "地址未变的编辑保存应保留机器配置摘要");
+        // 改地址（换了机器）：旧摘要作废。
+        cx.update(|_w, app| ui.update(app, |u, cx| u.persist_server_form(form("5.6.7.8"), cx)));
+        assert_eq!(spec_of(cx), "", "地址变了应清空旧摘要");
+    }
+
+    /// 进程内 mock 连接 + 专用命令树链路（回归两条）：
+    /// 1) 连接转 Live 后侧栏树须刷新——go_live 曾只 notify 不刷树，专用命令组
+    ///    一直是连接发起时（连接中态）的空组：点不开，直到「新增」等操作顺带刷新；
+    /// 2) 系统信息探针的规格回写（库内摘要为空 → 首探必回写）不得在宿主租约内
+    ///    回主窗刷树（曾租约重入 panic，进程直接 abort）。
+    #[gpui::test]
+    fn connect_live_shows_dedicated_commands(cx: &mut TestAppContext) {
+        sandbox_home();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let _ = crate::RUNTIME.set(rt);
+        let server = crate::RUNTIME
+            .get()
+            .unwrap()
+            .block_on(sshrust_core::mock::spawn())
+            .expect("mock server");
+        let (ui, cx) = cx.add_window_view(|_w, cx| AppUi::new(cx));
+        cx.run_until_parked();
+        let cmd = |s: &'static str| {
+            NodeKind::Command(crate::db::CommandData {
+                command: s.into(),
+                description: String::new(),
+            })
+        };
+        let (sid, cid, fid, ccid) = cx.update(|_w, app| {
+            ui.update(app, |u, _| {
+                let s = u.db.insert(NewNode {
+                    parent: ROOT_SERVERS,
+                    name: "mock".into(),
+                    kind: NodeKind::Server(ServerData {
+                        host: "127.0.0.1".into(),
+                        port: server.port,
+                        username: "test".into(),
+                        auth: StoredAuth::Password(Some("test".into())),
+                        mode: crate::db::ConnectMode::Ip,
+                        iroh_relay: String::new(),
+                        iroh_token: String::new(),
+                        spec: String::new(),
+                        protocol: Default::default(),
+                    }),
+                });
+                let c = u.db.insert(NewNode { parent: s.id, name: "wake".into(), kind: cmd("echo hi") });
+                let f = u.db.insert(NewNode { parent: s.id, name: "syscmds".into(), kind: NodeKind::Folder });
+                let cc = u.db.insert(NewNode { parent: f.id, name: "apt".into(), kind: cmd("apt-get update") });
+                (s.id, c.id, f.id, cc.id)
+            })
+        });
+        cx.update(|_w, app| {
+            ui.update(app, |u, cx| {
+                u.open_connecting_tab(
+                    "mock".into(),
+                    sshrust_core::ConnectParams {
+                        host: "127.0.0.1".into(),
+                        port: server.port,
+                        username: "test".into(),
+                        auth: sshrust_core::AuthMethod::Password("test".into()),
+                        cols: 100,
+                        rows: 30,
+                        transport: sshrust_core::Transport::Tcp,
+                    },
+                    Some("server".into()),
+                    cx,
+                );
+            })
+        });
+        // 回环连接走真实 tokio I/O：每拍推进模拟时钟（宿主 ticker/超时）、
+        // 跑空前台任务并让出一点真实时间给网络线程。
+        let pump = |cx: &mut gpui::VisualTestContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut live = false;
+        for _ in 0..200 {
+            pump(cx);
+            live = cx.update(|_w, app| ui.read(app).active_server_node(app).is_some());
+            if live {
+                break;
+            }
+        }
+        assert!(live, "mock 连接应在限时内转 Live");
+
+        // 布局断言用 debug_bounds（行首次渲染才登记）；gpui 的帧缓冲复用不清旧
+        // 条目，「行消失」改用树的展开状态判断。
+        let settle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|w, cx| w.draw(cx).clear());
+        };
+        settle(cx);
+        let sel = |id: usize| -> &'static str { Box::leak(format!("tree-node-{id}").into_boxed_str()) };
+        let rendered = |cx: &mut gpui::VisualTestContext, id: usize| cx.debug_bounds(sel(id)).is_some();
+        let expanded = |cx: &mut gpui::VisualTestContext, id: usize| {
+            cx.update(|_w, app| ui.update(app, |u, cx| u.tree.read(cx).is_expanded(id)))
+        };
+        let click = |cx: &mut gpui::VisualTestContext, id: usize| {
+            let b = cx.debug_bounds(sel(id)).unwrap_or_else(|| panic!("行 {id} 应已渲染才能点击"));
+            let p = gpui::Point::new(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
+            cx.simulate_mouse_move(p, None, Default::default());
+            cx.simulate_mouse_down(p, gpui::MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(p, gpui::MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            settle(cx);
+        };
+
+        // 1) 转 Live 即刷新：专用命令/专用目录行入树（分组自动展开），目录默认收起。
+        assert!(rendered(cx, cid as usize), "转 Live 后专用命令行应已入树");
+        assert!(rendered(cx, fid as usize), "转 Live 后专用目录行应已入树");
+        assert!(!rendered(cx, ccid as usize), "专用目录默认收起");
+        assert!(expanded(cx, KIT_GROUP_SERVER_CMDS), "首次连上专用命令组应自动展开");
+        // 分组可开合：点一下收起，再点展开。
+        click(cx, KIT_GROUP_SERVER_CMDS);
+        assert!(!expanded(cx, KIT_GROUP_SERVER_CMDS), "点分组应收起");
+        click(cx, KIT_GROUP_SERVER_CMDS);
+        assert!(expanded(cx, KIT_GROUP_SERVER_CMDS), "再点分组应重新展开");
+        // 展开专用目录 → 其下命令行出现。
+        click(cx, fid as usize);
+        assert!(expanded(cx, fid as usize), "点专用目录应展开");
+        assert!(rendered(cx, ccid as usize), "展开专用目录后其命令行应出现");
+
+        // 2) 系统信息探针 → 规格回写。库内摘要为空，首探必回写；宿主在 tabs
+        //    首位，主窗 refresh_tree 必回读它——回写若在宿主租约内即崩。
+        cx.update(|_w, app| {
+            ui.update(app, |u, cx| {
+                let Some(crate::app_ui::AnyHost::Ssh(h)) = u.active_host(cx) else {
+                    panic!("应有激活的 SSH 宿主");
+                };
+                h.update(cx, |h, cx| {
+                    h.interest.sys = true;
+                    h.maybe_probe_sysinfo(cx);
+                });
+            })
+        });
+        let mut spec = String::new();
+        for _ in 0..200 {
+            pump(cx);
+            spec = cx.update(|_w, app| {
+                ui.update(app, |u, _| {
+                    match u.db.node(sid).map(|n| &n.kind) {
+                        Some(NodeKind::Server(d)) => d.spec.clone(),
+                        _ => "?".into(),
+                    }
+                })
+            });
+            if !spec.is_empty() {
+                break;
+            }
+        }
+        assert_ne!(spec, "", "首探后机器配置摘要应回写入库（且不得租约重入崩溃）");
+    }
+
     /// 常用命令：表单产物落库（通用/专用两种挂载点）+ 说明字段回读 +
     /// 无终端运行出浮条 + 跨树拖拽被拒（三棵树互不相通）。
     #[gpui::test]

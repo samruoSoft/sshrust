@@ -10,6 +10,7 @@ mod dir_panel;
 mod form_command_edit;
 mod form_folder_edit;
 mod form_service_edit;
+mod geoip;
 mod host;
 mod hosts;
 mod i18n;
@@ -20,6 +21,7 @@ mod netinfo;
 mod procs;
 mod rdp;
 mod rdp_host;
+mod security_panel;
 mod settings_view;
 mod sidebar;
 mod sysinfo;
@@ -47,6 +49,10 @@ fn main() {
         .build()
         .expect("tokio runtime");
     RUNTIME.set(runtime).ok();
+    // IP 地理标注三层服务：mmdb 离线库（存在才载入，过期 35 天后台换新，
+    // 缺失不自动下载——设置 › 网络里按需下载）+ 在线查询缓存 + ip-api 批量
+    // 查询 worker。失败不阻塞任何流程，安全面板降级为纯 IP 显示。
+    geoip::ensure_started();
 
     // Dock 重开回调在 Application 构建期注册，而 AppUi 实体要到 run 回调里才
     // 创建——经共享槽转交（回调里取一份克隆）。

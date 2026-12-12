@@ -678,6 +678,111 @@ impl SettingsView {
                     .text_color(rgb(pal.dim))
                     .child(crate::i18n::tl(loc, crate::i18n::Tr::NetSettingsHint)),
             )
+            // ----- IP 地理库（离线 mmdb 按需下载/更新；缺库时在线查询兜底） -----
+            .child(Self::section_label(
+                crate::i18n::tl(loc, crate::i18n::Tr::SetGeoipTitle),
+                pal,
+            ))
+            .child({
+                // 状态行：已下载（日期 · 大小）/ 未下载 / 更新中。
+                let status_txt = match crate::geoip::status() {
+                    crate::geoip::GeoStatus::Loading | crate::geoip::GeoStatus::Updating => {
+                        crate::i18n::tl(loc, crate::i18n::Tr::SetGeoipUpdating).to_string()
+                    }
+                    _ => match crate::geoip::db_info() {
+                        Some((bytes, date)) => crate::i18n::tlf(
+                            loc,
+                            crate::i18n::Tr::SetGeoipReady,
+                            &[&date, &format!("{:.0} MB", bytes as f64 / 1e6)],
+                        ),
+                        None => crate::i18n::tl(loc, crate::i18n::Tr::SetGeoipAbsent).to_string(),
+                    },
+                };
+                let busy = matches!(
+                    crate::geoip::status(),
+                    crate::geoip::GeoStatus::Loading | crate::geoip::GeoStatus::Updating
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    // 行本身也不得参与列 min-content 撑宽（英文长状态文案
+                    // 会复现「输入盒塌陷」，同下 hint 的 min_w_0 理由）。
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(pal.muted))
+                            .child(status_txt),
+                    )
+                    .child(kit_button::button(
+                        "geoip-update",
+                        crate::i18n::tl(
+                            loc,
+                            if crate::geoip::db_info().is_some() {
+                                crate::i18n::Tr::SetGeoipBtnUpdate
+                            } else {
+                                crate::i18n::Tr::SetGeoipBtnDownload
+                            },
+                        ),
+                        ButtonKind::Secondary,
+                        ButtonSize::Sm,
+                        !busy,
+                        kit,
+                        cx,
+                        |s: &mut SettingsView, _ev, _w, cx| {
+                            crate::geoip::request_update();
+                            s.watch_geo_update(cx);
+                        },
+                    ))
+            })
+            // ip2region（CN 城市库，自动管理：缺省下载/35 天换新，无需按钮）。
+            .child({
+                let xdb_txt = match crate::geoip::xdb_info() {
+                    Some((bytes, date)) => crate::i18n::tlf(
+                        loc,
+                        crate::i18n::Tr::SetGeoipXdbReady,
+                        &[&date, &format!("{:.0} MB", bytes as f64 / 1e6)],
+                    ),
+                    None => crate::i18n::tl(loc, crate::i18n::Tr::SetGeoipXdbAbsent).to_string(),
+                };
+                div()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(pal.muted))
+                    .child(xdb_txt)
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .text_color(rgb(pal.dim))
+                    .child(crate::i18n::tl(loc, crate::i18n::Tr::SetGeoipHint)),
+            )
+    }
+
+    /// 地理库下载/更新进行中：轮询状态直到结束（每 600ms notify 本窗刷状态行；
+    /// 下载完成即自动停）。
+    fn watch_geo_update(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(600))
+                    .await;
+                let busy = matches!(
+                    crate::geoip::status(),
+                    crate::geoip::GeoStatus::Loading | crate::geoip::GeoStatus::Updating
+                );
+                let _ = this.update(cx, |_, cx| cx.notify());
+                if !busy {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 

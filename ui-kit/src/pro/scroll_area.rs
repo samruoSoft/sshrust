@@ -19,7 +19,7 @@
 
 use gpui::{
     prelude::*, AnyElement, App, CursorStyle, DragMoveEvent, Entity, MouseButton, Point,
-    RenderOnce, ScrollHandle, ScrollWheelEvent, Styled, Window, div, px, rgba,
+    RenderOnce, ScrollHandle, ScrollWheelEvent, Styled, Window, div, point, px, rgba,
 };
 use std::rc::Rc;
 
@@ -128,6 +128,10 @@ pub struct ScrollArea {
     virtual_x: Option<VirtualX>,
     /// 滚动条与容器右缘的让位距离（如侧栏右缘的宽度拖柄）。
     right_inset: f32,
+    /// 嵌套滚动捕获（真实 Y 滚动）：鼠标在本区滚动时优先滚本区（手动滚
+    /// 句柄 + 阻断冒泡），到边放行外层——gpui 原生滚动监听不消费事件，
+    /// 嵌套时内层会被外层抢占。
+    wheel_capture: bool,
     theme: Theme,
 }
 
@@ -141,6 +145,7 @@ impl ScrollArea {
             virtual_y: None,
             virtual_x: None,
             right_inset: 0.,
+            wheel_capture: false,
             theme: Theme::DARK,
         }
     }
@@ -171,8 +176,15 @@ impl ScrollArea {
             }),
             virtual_x: None,
             right_inset: 0.,
+            wheel_capture: false,
             theme: Theme::DARK,
         }
+    }
+
+    /// 嵌套滚动捕获（真实 Y 滚动专用）：见字段注释。
+    pub fn capture_wheel(mut self) -> Self {
+        self.wheel_capture = true;
+        self
     }
 
     pub fn axis(mut self, axis: ScrollAxis) -> Self {
@@ -305,6 +317,7 @@ impl RenderOnce for ScrollArea {
                     .on_scroll_wheel({
                         let s = self.state.clone();
                         move |_e: &ScrollWheelEvent, _w: &mut Window, cx: &mut App| {
+
                             s.update(cx, |_, cx| cx.notify());
                         }
                     });
@@ -361,6 +374,43 @@ impl RenderOnce for ScrollArea {
             )
             .absolute()
             .size_0());
+
+        // —— 嵌套滚动捕获层（真实 Y 滚动 + capture_wheel）——
+        // gpui 滚轮监听不消费事件：嵌套时外层容器会抢占本区滚轮。此层在
+        // 内容之上接管：内层可滚（未到边）则手动滚动句柄并阻断冒泡（内层
+        // 自身的原生应用监听注册更早、冒泡更晚，会被一并阻断，不会双重滚
+        // 动）；到边放行 → 外层接管——「焦点处优先、到边链式」的嵌套语义。
+        if self.wheel_capture && self.virtual_y.is_none() && matches!(self.axis, ScrollAxis::Y) {
+            let handle = self.state.read(cx).handle.clone();
+            let lh: f32 = _window.line_height().into();
+            root = root.child(
+                div()
+                    .id(("scroll-wheel-capture", owner))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_scroll_wheel(move |e: &ScrollWheelEvent, window: &mut Window, cx: &mut App| {
+                        let dy: f32 = e.delta.pixel_delta(px(lh)).y.into();
+                        if dy == 0. {
+                            return;
+                        }
+                        let off_y: f32 = handle.offset().y.into();
+                        let max_y: f32 = handle.max_offset().height.into();
+
+                        // offset.y ∈ [−max, 0]；dy<0 = 向下滚（趋向 −max）。
+                        // 容差方向：需要该方向上仍有 ≥0.5px 余量才算可消费
+                        //（写在边界另一侧会把到边的滚轮也吃掉，外层永远接管不了）。
+                        let can = if dy < 0. { off_y > -max_y + 0.5 } else { off_y < -0.5 };
+                        if can {
+                            let o = handle.offset();
+                            handle.set_offset(point(o.x, px((off_y + dy).clamp(-max_y, 0.))));
+                            window.refresh();
+                            cx.stop_propagation();
+                        }
+                    }),
+            );
+        }
 
         // —— Y 滚动条 overlay ——
         if let Some((thumb_h, travel, top)) = y_m {
@@ -587,5 +637,89 @@ mod tests {
         assert_eq!(top, 0.);
         let (_, travel, top) = thumb_metrics(100., 50., 50., 999.).unwrap();
         assert_eq!(top, travel);
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+    use gpui::{point, px};
+
+    /// 嵌套滚动（外层真实滚动 + 内层真实滚动 capture_wheel）：
+    /// 鼠标在内层上滚轮 → 只有内层动、外层不动；内层到底后 → 外层接管。
+    struct Harness {
+        outer: Entity<ScrollAreaState>,
+        inner: Entity<ScrollAreaState>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = div().id("inner-rows").h(px(1000.)).w_full();
+            div().size_full().child(ScrollArea::new(
+                self.outer.clone(),
+                div()
+                    .id("outer-content")
+                    .h(px(2000.))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().id("spacer-top").h(px(100.)).w_full())
+                    .child(
+                        div()
+                            .id("inner-holder")
+                            .h(px(120.))
+                            .w_full()
+                            .child(
+                                ScrollArea::new(self.inner.clone(), rows).capture_wheel(),
+                            ),
+                    ),
+            ))
+        }
+    }
+
+    fn offsets(h: &Entity<Harness>, cx: &mut gpui::VisualTestContext) -> (f32, f32) {
+        h.update(cx, |har, cx| {
+            let i: f32 = har.inner.read(cx).handle.offset().y.into();
+            let o: f32 = har.outer.read(cx).handle.offset().y.into();
+            (i, o)
+        })
+    }
+
+    #[gpui::test]
+    fn nested_wheel_focuses_inner_then_chains(cx: &mut gpui::TestAppContext) {
+        let (h, mut cx) = cx.add_window_view(|_w, cx| Harness {
+            outer: cx.new(|_| ScrollAreaState::new(9101)),
+            inner: cx.new(|_| ScrollAreaState::new(9102)),
+        });
+        cx.run_until_parked();
+        // 鼠标停在内层中心（内层在 y=100..220）。
+        let p = point(px(200.), px(160.));
+        cx.simulate_mouse_move(p, None, Default::default());
+        cx.run_until_parked();
+        let wheel = |dy: f32| gpui::ScrollWheelEvent {
+            position: p,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(dy))),
+            modifiers: Default::default(),
+            touch_phase: Default::default(),
+        };
+        // —— 第 1 滚（向下 40px）：内层动、外层不动 ——
+        cx.simulate_event(wheel(-40.));
+        cx.run_until_parked();
+        let (i, o) = offsets(&h, cx);
+        assert!(i < -0.5, "内层应已滚动 i={i}");
+        assert_eq!(o, 0., "外层不应动 o={o}");
+        // —— 连滚多下把内层打到底（内容 1000 / 视口 120 → max=880）——
+        for _ in 0..40 {
+            cx.simulate_event(wheel(-80.));
+        }
+        cx.run_until_parked();
+        let (i, o) = offsets(&h, cx);
+        assert!((-i - 880.).abs() < 1., "内层应到底 i={i}");
+        // —— 到底后续滚：外层接管 ——
+        cx.simulate_event(wheel(-40.));
+        cx.run_until_parked();
+        let (i2, o2) = offsets(&h, cx);
+        assert_eq!(i2, i, "内层已在底，不再动");
+        assert!(o2 < -0.5, "外层应接管 o={o2}");
     }
 }

@@ -71,6 +71,8 @@ pub(crate) enum RightPage {
     Dir,
     /// 系统信息（系统/CPU/内存/网络/磁盘）。**默认页**。
     SysInfo,
+    /// 安全（fail2ban 防护统计 / 登录风险与记录 / sshd 与防火墙配置）。
+    Security,
     /// 进程列表（全量进程，表头排序，CPU% 双拍差分）。
     Processes,
     /// 会话状态（按 tab 列连接状态/流量/时长）。
@@ -511,6 +513,10 @@ impl AppUi {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            crate::rdp_host::RdpHostEvent::Live => {
+                // 首帧已到：刷新侧栏在线圆点（开窗时那次刷新还是「连接中」态）。
+                self.refresh_tree(cx);
+            }
             crate::rdp_host::RdpHostEvent::Closed { reason } => {
                 self.refresh_tree(cx);
                 let id = host.read(cx).id;
@@ -560,6 +566,12 @@ impl AppUi {
             HostEvent::Notice(msg) if in_tabs => {
                 self.show_notice(msg.clone(), cx);
             }
+            HostEvent::Live => {
+                // 宿主已转 Live：主窗刷新侧栏圆点/专用命令组。连接发起时的那次
+                // 刷新还是「连接中」态（专用命令组为空），不补这一次树就一直是
+                // 旧数据——专用命令点不开，直到「新增」等操作顺带刷新。
+                self.refresh_tree(cx);
+            }
             HostEvent::Closed { reason } => {
                 // 宿主已转 Failed：主窗刷新侧栏圆点/专用命令组；若宿主在弹出
                 // 窗口中，记录原因并关其窗（on_window_closed 随即收回成 Failed tab）。
@@ -579,6 +591,7 @@ impl AppUi {
             dir: self.right_open && self.right_page == RightPage::Dir,
             sys: self.right_open && self.right_page == RightPage::SysInfo,
             procs: self.right_open && self.right_page == RightPage::Processes,
+            security: self.right_open && self.right_page == RightPage::Security,
         }
     }
 
@@ -716,6 +729,19 @@ impl AppUi {
     ) {
         let icon = out.icon.clone();
         // relay/令牌已迁全局设置（db::iroh_global）；ServerData 的旧字段仅作兼容保留。
+        // 编辑时保留机器配置摘要（树行徽章的探针缓存）：地址未变仍是同一台机器；
+        // 地址变了旧摘要作废，清空待下次登录探针回写。曾无条件清空——保存后
+        // 徽章消失，且在连着的会话里下一次探针即触发摘要回写。
+        let spec = out
+            .editing
+            .and_then(|id| self.db.node(id))
+            .and_then(|n| match &n.kind {
+                NodeKind::Server(d) if d.host == out.host && d.port == out.port => {
+                    Some(d.spec.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
         let data = ServerData {
             host: out.host,
             port: out.port,
@@ -724,7 +750,7 @@ impl AppUi {
             mode: out.mode,
             iroh_relay: String::new(),
             iroh_token: String::new(),
-            spec: String::new(),
+            spec,
             protocol: out.protocol,
         };
         let node_id = match out.editing {
@@ -2053,6 +2079,7 @@ impl AppUi {
         match self.right_page {
             RightPage::Dir => self.render_right_dir(win_h, cx),
             RightPage::SysInfo => self.render_sys_panel(win_h, cx),
+            RightPage::Security => self.render_security_panel(win_h, cx),
             RightPage::Processes => self.render_procs_panel(win_h, cx),
             RightPage::Sessions => self.render_sessions_panel(win_h, cx),
         }
@@ -2329,6 +2356,14 @@ impl AppUi {
                 crate::i18n::Tr::TipToolSys,
                 cx,
                 |this, _w, cx| this.select_right_page(RightPage::SysInfo, cx),
+            ))
+            .child(self.toolbar_button(
+                "rt-sec",
+                |fg: u32| svg_icon(icons::SHIELD, 15., fg),
+                self.right_open && self.right_page == RightPage::Security,
+                crate::i18n::Tr::TipToolSec,
+                cx,
+                |this, _w, cx| this.select_right_page(RightPage::Security, cx),
             ))
             .child(self.toolbar_button(
                 "rt-sessions",

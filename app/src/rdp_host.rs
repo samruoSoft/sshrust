@@ -24,8 +24,10 @@ use crate::rdp::{
     RdpParams, RdpStep,
 };
 
-/// RDP 宿主 → 壳事件（对齐 SessionHost 的 HostEvent::Closed 语义）。
+/// RDP 宿主 → 壳事件（对齐 SessionHost 的 HostEvent::Live/Closed 语义）。
 pub(crate) enum RdpHostEvent {
+    /// 首帧已到（宿主已转 Live；主窗刷新侧栏在线圆点）。
+    Live,
     Closed { reason: String },
 }
 
@@ -115,6 +117,9 @@ impl RdpHost {
                                     height: hh,
                                 };
                                 h.connect_log.clear();
+                                // 通知主窗刷新侧栏在线圆点（事件在宿主租约
+                                // 释放后派发，同 SSH 的 HostEvent::Live）。
+                                cx.emit(RdpHostEvent::Live);
                             } else if let RdpKind::Live { view, .. } = &h.kind {
                                 view.update(cx, |v, cx| v.set_frame(frame, cx));
                             }

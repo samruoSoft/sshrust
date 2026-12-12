@@ -32,6 +32,7 @@ use sshrust_core::{ConnectParams, ConnectStep, Session, SessionEvent, Transport}
 use crate::dir_panel::DirTree;
 use crate::netinfo::NetInfo;
 use crate::procs::ProcState;
+use crate::security_panel::SecState;
 use crate::sysinfo::SysInfo;
 use crate::theme::{self, PalFx};
 use crate::transfer::TransferItem;
@@ -59,6 +60,9 @@ pub(crate) enum HostEvent {
     ConfirmOverwrite { files: Vec<std::path::PathBuf>, remote_dir: String, conflicts: usize },
     /// 浮条提示（如「当前目录未知」）。
     Notice(String),
+    /// 会话已连上（宿主已转 Live；主窗刷新侧栏圆点/专用命令组——连接发起时
+    /// 那次刷新还是「连接中」态，专用命令组为空）。
+    Live,
     /// 会话已断开（宿主已转 Failed；主窗刷新侧栏圆点，连接窗并回主窗）。
     Closed { reason: String },
 }
@@ -69,6 +73,7 @@ pub(crate) struct Interest {
     pub dir: bool,
     pub sys: bool,
     pub procs: bool,
+    pub security: bool,
 }
 
 pub(crate) struct SessionHost {
@@ -101,6 +106,11 @@ pub(crate) struct SessionHost {
     /// 进程页虚拟滚动偏移（px；渲染期换算可视行窗口）。
     pub(crate) procs_scroll_y: f32,
 
+    // —— 安全面板（security_panel.rs） ——
+    pub(crate) sec: SecState,
+    pub(crate) sec_scroll: Entity<ScrollAreaState>,
+    pub(crate) sec_detail_scroll: Entity<ScrollAreaState>,
+
     // —— 其他 ——
     /// P2P 网络探测（iroh 连接成功后由 netinfo::probe 常驻轮询填充）。
     pub(crate) net: Option<NetInfo>,
@@ -112,7 +122,7 @@ pub(crate) struct SessionHost {
 
 impl EventEmitter<HostEvent> for SessionHost {}
 
-/// 每宿主滚动条 owner id：`host_id*8 + 0..3`（避开主窗固定 1..7；
+/// 每宿主滚动条 owner id：`host_id*8 + 0..5`（避开主窗固定 1..7；
 /// 连接窗终端滚动另用 1_000_000+id，三者互不碰撞）。
 fn scroll_owner(host_id: u64, k: u64) -> usize {
     (host_id * 8 + k) as usize
@@ -145,11 +155,15 @@ impl SessionHost {
         let sys_scroll = cx.new(|_| ScrollAreaState::new(scroll_owner(id, 1)));
         let procs_scroll = cx.new(|_| ScrollAreaState::new(scroll_owner(id, 2)));
         let procs_detail_scroll = cx.new(|_| ScrollAreaState::new(scroll_owner(id, 3)));
+        let sec_scroll = cx.new(|_| ScrollAreaState::new(scroll_owner(id, 4)));
+        let sec_detail_scroll = cx.new(|_| ScrollAreaState::new(scroll_owner(id, 5)));
         // 滚动条显隐/锚点变化 → 宿主 notify → 承载壳重绘。
         cx.observe(&transfer_scroll, |_, _, cx| cx.notify()).detach();
         cx.observe(&sys_scroll, |_, _, cx| cx.notify()).detach();
         cx.observe(&procs_scroll, |_, _, cx| cx.notify()).detach();
         cx.observe(&procs_detail_scroll, |_, _, cx| cx.notify()).detach();
+        cx.observe(&sec_scroll, |_, _, cx| cx.notify()).detach();
+        cx.observe(&sec_detail_scroll, |_, _, cx| cx.notify()).detach();
 
         let this = Self {
             id,
@@ -168,6 +182,9 @@ impl SessionHost {
             procs_scroll,
             procs_detail_scroll,
             procs_scroll_y: 0.,
+            sec: SecState::new(),
+            sec_scroll,
+            sec_detail_scroll,
             net: None,
             connect_log: Vec::new(),
             interest: Interest::default(),
@@ -227,6 +244,9 @@ impl SessionHost {
         }
         if i.procs {
             self.maybe_probe_procs(cx);
+        }
+        if i.security {
+            self.maybe_probe_security(cx);
         }
     }
 
@@ -335,6 +355,10 @@ impl SessionHost {
         self.kind = TabKind::Live { term, session, opened_at: Instant::now() };
         // 连接成功即收掉过程日志（失败页不再需要）。
         self.connect_log.clear();
+        // 通知壳刷新（侧栏在线圆点 / 专用命令组随当前服务器加载）。此处处在
+        // 宿主 update 闭包内，不能直接回主窗刷树（refresh_tree 会回读本宿主）；
+        // 走事件，订阅方在租约释放后执行。
+        cx.emit(HostEvent::Live);
         // 初始 cwd 兜底（目录页可见与否由 interest 闸门控制实际取数）。
         self.maybe_fetch_dir(cx);
     }
@@ -400,6 +424,9 @@ impl SessionHost {
                     }
                     if h.interest.procs {
                         h.maybe_probe_procs(cx);
+                    }
+                    if h.interest.security {
+                        h.maybe_probe_security(cx);
                     }
                     h.tick_transfers(cx);
                     // 有可见面板或有跑动中的传输才重绘（对齐原「right_open 才

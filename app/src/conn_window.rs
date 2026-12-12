@@ -111,6 +111,8 @@ impl ConnectionWindow {
                         cx.notify();
                     }
                     HostEvent::Notice(msg) => this.show_notice(msg.clone(), cx),
+                    // 侧栏树归主窗（Live 由主窗统一刷新）；本窗经 observe 重绘。
+                    HostEvent::Live => {}
                     HostEvent::Closed { .. } => {}
                 })
                 .detach();
@@ -143,7 +145,7 @@ impl ConnectionWindow {
             .max(crate::procs::DETAIL_MIN_H);
         // SSH 宿主进窗即接管面板闸门（默认目录页可见 → 立即取数）。
         if let crate::app_ui::AnyHost::Ssh(h) = &host {
-            let interest = Interest { dir: true, sys: false, procs: false };
+            let interest = Interest { dir: true, sys: false, procs: false, security: false };
             h.update(cx, |h, cx| h.set_interest(interest, cx));
         }
 
@@ -175,6 +177,7 @@ impl ConnectionWindow {
                 dir: self.right_open && self.right_page == RightPage::Dir,
                 sys: self.right_open && self.right_page == RightPage::SysInfo,
                 procs: self.right_open && self.right_page == RightPage::Processes,
+                security: self.right_open && self.right_page == RightPage::Security,
             };
             host.update(cx, |h, cx| h.set_interest(i, cx));
         }
@@ -439,6 +442,14 @@ impl ConnectionWindow {
                 sys_active,
                 crate::i18n::Tr::TipToolSys,
                 RightPage::SysInfo,
+                cx,
+            ))
+            .child(page_btn(
+                "crt-sec",
+                icons::SHIELD,
+                self.right_open && self.right_page == RightPage::Security,
+                crate::i18n::Tr::TipToolSec,
+                RightPage::Security,
                 cx,
             ))
             .child(page_btn(
@@ -833,6 +844,10 @@ impl ConnectionWindow {
             RightPage::SysInfo => base
                 .child(SessionHost::render_sys_title(host, cx))
                 .child(SessionHost::render_sys_area(host, self.right_w, cx))
+                .child(self.render_width_handle(cx)),
+            RightPage::Security => base
+                .child(SessionHost::render_sec_title(host, cx))
+                .child(SessionHost::render_sec_area(host, self.right_w, cx))
                 .child(self.render_width_handle(cx)),
             RightPage::Processes | RightPage::Sessions => {
                 // 连接窗不设会话状态页（状态栏已有该连接统计）；Sessions 不可达，

@@ -1,6 +1,6 @@
 [package]
 name = "sshrust-app"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 # Apache-2.0 + Commons Clause 无 SPDX 标识，指到仓库根 LICENSE（不发布 crates.io）
 license-file = "../LICENSE"
@@ -15,6 +15,7 @@ anyhow = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+maxminddb = { version = "0.24", features = ["mmap"] }
 sys-locale = "0.3.2"
 rfd = "0.15"
 ironrdp-connector = "=0.12.0"

@@ -221,6 +221,8 @@ pub enum Tr {
     TipToolDir,
     /// 工具·系统信息。
     TipToolSys,
+    /// 工具·安全。
+    TipToolSec,
     /// 工具·会话状态。
     TipToolSessions,
     /// 工具·进程列表。
@@ -256,6 +258,120 @@ pub enum Tr {
     SysDiskUsed,
     /// 「{0}/s」速率后缀。
     RateSuffix,
+
+    // ---- 安全面板 ----
+    SecTitle,
+    SecEmptyHint,
+    SecNoData,
+    SecRefreshTip,
+    SecSecOverview,
+    SecSecF2b,
+    SecSecRisk,
+    SecSecLogins,
+    SecSecConf,
+    /// 红风险：未装 fail2ban。
+    SecRiskNoF2b,
+    /// 黄风险：密码认证开启。
+    SecRiskPassword,
+    /// 黄风险：root 允许密码登录。
+    SecRiskRoot,
+    /// 黄风险：无活跃防火墙。
+    SecRiskNoFw,
+    /// Info（{0} = 失败次数）：爆破频繁。
+    SecRiskBrute,
+    /// 绿：未发现明显风险。
+    SecRiskOk,
+    /// fail2ban 运行中（{0} = jail 数）。
+    SecF2bRunning,
+    /// fail2ban 未安装。
+    SecF2bNone,
+    /// fail2ban 已装但未运行。
+    SecF2bNoResp,
+    /// jail 表列头。
+    SecF2bJail,
+    SecF2bFailed,
+    SecF2bBanned,
+    SecF2bCur,
+    SecBannedIps,
+    SecFailedInLog,
+    SecLastbNote,
+    SecNoLog,
+    /// 登录风险卡页签。
+    SecRiskTabStats,
+    SecRiskTabDetails,
+    /// 明细标题（{0} = 条数）。
+    SecDetailCount,
+    /// 明细列头。
+    SecDColGeo,
+    SecDColTime,
+    SecDColUser,
+    SecDColPort,
+    SecDColStatus,
+    /// 明细状态值。
+    SecDFail,
+    SecDOk,
+    /// 明细筛选：全部。
+    SecFilterAll,
+    /// 明细筛选后无匹配。
+    SecDetailEmpty,
+    /// 地理库状态行。
+    SecGeoLoading,
+    SecGeoFailed,
+    SecSshdPort,
+    SecSshdRoot,
+    SecSshdPasswd,
+    SecSshdPubkey,
+    SecKeys,
+    /// 配置值 开/关。
+    SecOn,
+    SecOff,
+    /// root 仅密钥登录。
+    SecRootKP,
+    /// root 禁止登录。
+    SecRootNo,
+    SecFwUfw,
+    SecFwFirewalld,
+    SecFwNft,
+    SecFwActive,
+    SecFwInactive,
+    /// fail2ban 一键安装与配置。
+    SecInstallBtn,
+    SecInstalling,
+    SecNeedRoot,
+    SecCfgBtn,
+    SecCfgBantime,
+    SecCfgMaxretry,
+    SecCfgIgnoreip,
+    SecCfgIgnorePh,
+    SecCfgIgnoreHint,
+    SecCfgIgnoreBad,
+    SecCfgApply,
+    SecCfgApplying,
+    SecBt10m,
+    SecBt1h,
+    SecBt1d,
+    SecBt7d,
+    /// 当前生效（{0}=bantime {1}=maxretry {2}=ignoreip）。
+    SecCfgCur,
+    /// 三窗口统计行标签与列头。
+    SecWinToday,
+    SecWinYesterday,
+    SecWin7d,
+    SecWinFail,
+    SecWinBan,
+
+    // ---- 设置 › 网络 › IP 地理库 ----
+    SetGeoipTitle,
+    /// {0}=更新日期 {1}=大小。
+    SetGeoipReady,
+    SetGeoipAbsent,
+    SetGeoipUpdating,
+    SetGeoipBtnDownload,
+    SetGeoipBtnUpdate,
+    SetGeoipHint,
+    /// ip2region（CN 城市库，自动管理）状态行。
+    SetGeoipXdbReady,
+    SetGeoipXdbAbsent,
 
     // ---- 进程面板 ----
     ProcTitle,
@@ -722,6 +838,154 @@ impl Tr {
             Tr::SysDiskTotal => m!(loc, "总计", "Total"),
             Tr::SysDiskUsed => m!(loc, "已用", "Used"),
             Tr::RateSuffix => m!(loc, "{0}/s", "{0}/s"),
+
+            Tr::TipToolSec => m!(loc, "安全", "Security"),
+            Tr::SecTitle => m!(loc, "安全", "Security"),
+            Tr::SecEmptyHint => m!(
+                loc,
+                "连接服务器后查看其安全状况",
+                "Connect a server to view its security status"
+            ),
+            Tr::SecNoData => m!(loc, "正在读取安全信息…", "Reading security info…"),
+            Tr::SecRefreshTip => m!(loc, "立即刷新", "Refresh now"),
+            Tr::SecSecOverview => m!(loc, "安全概览", "Overview"),
+            Tr::SecSecF2b => m!(loc, "SSH 防护", "SSH Protection"),
+            Tr::SecSecRisk => m!(loc, "登录风险", "Login Risk"),
+            Tr::SecSecLogins => m!(loc, "登录记录", "Login Records"),
+            Tr::SecSecConf => m!(loc, "安全配置", "Security Config"),
+            Tr::SecRiskNoF2b => m!(
+                loc,
+                "未安装 fail2ban，SSH 缺少爆破防护",
+                "fail2ban not installed; SSH has no brute-force protection"
+            ),
+            Tr::SecRiskPassword => m!(
+                loc,
+                "SSH 密码认证开启（建议仅密钥登录）",
+                "SSH password auth is on (key-only login recommended)"
+            ),
+            Tr::SecRiskRoot => m!(loc, "root 允许密码登录", "root login with password is allowed"),
+            Tr::SecRiskNoFw => m!(loc, "未检测到活跃防火墙", "No active firewall detected"),
+            Tr::SecRiskBrute => m!(
+                loc,
+                "爆破频繁：日志中 {0} 次失败尝试（公网常态，已拦截即无碍）",
+                "Frequent brute-force: {0} failed attempts in logs (normal on public networks; fine if blocked)"
+            ),
+            Tr::SecRiskOk => m!(loc, "未发现明显风险", "No obvious risks found"),
+            Tr::SecF2bRunning => m!(loc, "运行中 · {0} 个 jail", "Running · {0} jails"),
+            Tr::SecF2bNone => m!(loc, "未安装 fail2ban", "fail2ban not installed"),
+            Tr::SecF2bNoResp => m!(loc, "fail2ban 已安装但未运行", "fail2ban installed but not running"),
+            Tr::SecF2bJail => m!(loc, "Jail", "Jail"),
+            Tr::SecF2bFailed => m!(loc, "累计失败", "Failed"),
+            Tr::SecF2bBanned => m!(loc, "累计封禁", "Banned"),
+            Tr::SecF2bCur => m!(loc, "当前", "Now"),
+            Tr::SecBannedIps => m!(loc, "当前封禁 IP", "Banned IPs"),
+            Tr::SecFailedInLog => m!(loc, "失败尝试", "Failed attempts"),
+            Tr::SecLastbNote => m!(
+                loc,
+                "最近 {0} 条失败登录（按来源聚合）",
+                "Last {0} failed logins (by source)"
+            ),
+            Tr::SecNoLog => m!(loc, "无可用的登录日志", "No readable login log"),
+            Tr::SecRiskTabStats => m!(loc, "统计", "Stats"),
+            Tr::SecRiskTabDetails => m!(loc, "明细", "Events"),
+            Tr::SecDetailCount => m!(loc, "最新明细（{0} 条）", "Latest events ({0})"),
+            Tr::SecDColGeo => m!(loc, "IP · 地区", "IP · Region"),
+            Tr::SecDColTime => m!(loc, "时间", "Time"),
+            Tr::SecDColUser => m!(loc, "用户", "User"),
+            Tr::SecDColPort => m!(loc, "端口", "Port"),
+            Tr::SecDColStatus => m!(loc, "状态", "Status"),
+            Tr::SecDFail => m!(loc, "失败", "Failed"),
+            Tr::SecDOk => m!(loc, "成功", "OK"),
+            Tr::SecFilterAll => m!(loc, "全部", "All"),
+            Tr::SecDetailEmpty => m!(loc, "无匹配记录", "No matching events"),
+            Tr::SecGeoLoading => m!(
+                loc,
+                "IP 地理库下载中…（完成后自动标注国家/城市）",
+                "Downloading GeoIP database… (country/city will appear when ready)"
+            ),
+            Tr::SecGeoFailed => m!(
+                loc,
+                "IP 地理库不可用，仅显示 IP（重启应用将重试下载）",
+                "GeoIP database unavailable; showing IPs only (retry on restart)"
+            ),
+            Tr::SecSshdPort => m!(loc, "SSH 端口", "SSH port"),
+            Tr::SecSshdRoot => m!(loc, "root 登录", "root login"),
+            Tr::SecSshdPasswd => m!(loc, "密码认证", "Password auth"),
+            Tr::SecSshdPubkey => m!(loc, "公钥认证", "Pubkey auth"),
+            Tr::SecKeys => m!(loc, "授权密钥", "Authorized keys"),
+            Tr::SecOn => m!(loc, "开启", "on"),
+            Tr::SecOff => m!(loc, "关闭", "off"),
+            Tr::SecRootKP => m!(loc, "仅密钥", "key-only"),
+            Tr::SecRootNo => m!(loc, "禁止", "denied"),
+            Tr::SecFwUfw => m!(loc, "防火墙 ufw", "Firewall ufw"),
+            Tr::SecFwFirewalld => m!(loc, "防火墙 firewalld", "Firewall firewalld"),
+            Tr::SecFwNft => m!(loc, "nftables 规则", "nftables rules"),
+            Tr::SecFwActive => m!(loc, "活跃", "active"),
+            Tr::SecFwInactive => m!(loc, "未启用", "inactive"),
+            Tr::SecInstallBtn => m!(loc, "一键安装", "Install fail2ban"),
+            Tr::SecInstalling => m!(
+                loc,
+                "安装中…（约 1-2 分钟，完成后自动刷新）",
+                "Installing… (1-2 min; auto-refreshes on completion)"
+            ),
+            Tr::SecNeedRoot => m!(loc, "需要 root 权限安装", "Root required to install"),
+            Tr::SecCfgBtn => m!(loc, "配置", "Configure"),
+            Tr::SecCfgBantime => m!(loc, "封禁时长", "Ban time"),
+            Tr::SecCfgMaxretry => m!(loc, "最大尝试", "Max retries"),
+            Tr::SecCfgIgnoreip => m!(loc, "白名单 IP", "Ignore IPs"),
+            Tr::SecCfgIgnorePh => m!(loc, "如 127.0.0.1/8", "e.g. 127.0.0.1/8"),
+            Tr::SecCfgIgnoreHint => m!(
+                loc,
+                "多个以空格分隔；建议包含本机出口 IP，避免误封自己",
+                "Space-separated; include your egress IP to avoid banning yourself"
+            ),
+            Tr::SecCfgIgnoreBad => m!(
+                loc,
+                "白名单含非法字符（仅允许 IP/CIDR 与空格）",
+                "Invalid characters in ignore list (only IP/CIDR and spaces allowed)"
+            ),
+            Tr::SecCfgApply => m!(loc, "应用并重载", "Apply & reload"),
+            Tr::SecCfgApplying => m!(loc, "应用中…", "Applying…"),
+            Tr::SecBt10m => m!(loc, "10分钟", "10m"),
+            Tr::SecBt1h => m!(loc, "1小时", "1h"),
+            Tr::SecBt1d => m!(loc, "1天", "1d"),
+            Tr::SecBt7d => m!(loc, "7天", "7d"),
+            Tr::SecCfgCur => m!(
+                loc,
+                "当前生效：封禁 {0} · 尝试 {1} · 白名单 {2}",
+                "Effective: ban {0} · retries {1} · ignore {2}"
+            ),
+            Tr::SecWinToday => m!(loc, "今日", "Today"),
+            Tr::SecWinYesterday => m!(loc, "昨日", "Yesterday"),
+            Tr::SecWin7d => m!(loc, "近 7 天", "Last 7 days"),
+            Tr::SecWinFail => m!(loc, "失败", "Failed"),
+            Tr::SecWinBan => m!(loc, "封禁", "Bans"),
+
+            Tr::SetGeoipTitle => m!(loc, "IP 地理库", "GeoIP Database"),
+            Tr::SetGeoipReady => m!(loc, "已下载 · {0} · {1}", "Downloaded · {0} · {1}"),
+            Tr::SetGeoipAbsent => m!(
+                loc,
+                "未下载（安全面板将按需在线查询并缓存 30 天）",
+                "Not downloaded (security panel queries online on demand, cached for 30 days)"
+            ),
+            Tr::SetGeoipUpdating => m!(loc, "下载/更新中…", "Downloading/updating…"),
+            Tr::SetGeoipBtnDownload => m!(loc, "下载", "Download"),
+            Tr::SetGeoipBtnUpdate => m!(loc, "更新", "Update"),
+            Tr::SetGeoipHint => m!(
+                loc,
+                "查询顺序：ip2region（CN 城市精准，11MB 自动管理）→ 离线库（约 120MB，月更，35 天自动换新）→ ip-api.com 在线并缓存 30 天（此方式会把查询的 IP 发送给对方）。",
+                "Lookup order: ip2region (accurate CN cities, 11MB, auto-managed) → offline database (~120MB, monthly, auto-refreshes after 35 days) → ip-api.com online with 30-day cache (this sends the queried IPs to that service)."
+            ),
+            Tr::SetGeoipXdbReady => m!(
+                loc,
+                "ip2region 城市库 · {0} · {1}（自动更新，查询最优先）",
+                "ip2region city database · {0} · {1} (auto-updated, first in lookup order)"
+            ),
+            Tr::SetGeoipXdbAbsent => m!(
+                loc,
+                "ip2region 城市库下载中…（完成后自动生效，CN 城市精度最佳）",
+                "Downloading ip2region city database… (auto-applies on completion; best CN city accuracy)"
+            ),
 
             Tr::ProcTitle => m!(loc, "进程", "Processes"),
             Tr::ProcEmptyHint => m!(loc, "连接服务器后查看进程", "Connect to a server to view processes"),

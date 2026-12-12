@@ -10,7 +10,8 @@
 //!
 //! ## 输入类型（TextField 实体）
 //! - `InputType::Text`：普通文本
-//! - `InputType::Password`：掩码圆点显示
+//! - `InputType::Password`：掩码圆点显示（每字素一个「•」；光标/选区/IME
+//!   坐标在真实内容偏移与圆点串显示偏移之间换算后再落到排版）
 //! - `InputType::Number`：仅数字（提交/粘贴时过滤非数字字符）
 //!
 //! ## 组件事件（`cx.subscribe(&field, …)` 订阅）
@@ -258,7 +259,27 @@ impl TextField {
         else {
             return 0;
         };
-        line.closest_index_for_x(position.x - bounds.left() + self.core.scroll_x)
+        self.from_display(line.closest_index_for_x(position.x - bounds.left() + self.core.scroll_x))
+    }
+
+    /// 真实内容字节偏移 → 显示串字节偏移（非掩码恒等）。
+    fn to_display(&self, offset: usize) -> usize {
+        if self.mask {
+            self.core.to_masked(offset)
+        } else {
+            offset
+        }
+    }
+
+    /// 显示串字节偏移 → 真实内容字节偏移（非掩码恒等）。
+    /// 掩码时排版的是圆点串（每字素一个「•」= 3 字节），其偏移与真实内容
+    /// 不成比例，直接当光标用会越界——`replace_in_range` 随即拒绝一切编辑。
+    fn from_display(&self, offset: usize) -> usize {
+        if self.mask {
+            self.core.from_masked(offset)
+        } else {
+            offset
+        }
     }
 }
 
@@ -335,6 +356,7 @@ impl EntityInputHandler for TextField {
     ) -> Option<gpui::Bounds<Pixels>> {
         let last_layout = self.core.last_layout.as_ref()?;
         let range = self.core.range_from_utf16(&range_utf16);
+        let range = self.to_display(range.start)..self.to_display(range.end);
         Some(gpui::Bounds::from_corners(
             point(
                 bounds.left() + last_layout.x_for_index(range.start) - self.core.scroll_x,
@@ -355,8 +377,9 @@ impl EntityInputHandler for TextField {
     ) -> Option<usize> {
         let bounds = self.core.last_bounds?;
         let last_layout = self.core.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(position.x - bounds.origin.x + self.core.scroll_x)?;
-        Some(self.core.offset_to_utf16(utf8_index))
+        let utf8_index =
+            last_layout.index_for_x(position.x - bounds.origin.x + self.core.scroll_x)?;
+        Some(self.core.offset_to_utf16(self.from_display(utf8_index)))
     }
 }
 
@@ -420,9 +443,10 @@ impl Element for TextFieldElement {
         let marked_range = input.core.marked_range.clone();
         let style = window.text_style();
 
-        // 掩码显示：光标/选区索引按真实内容长度换算，宽度以掩码字形近似。
+        // 掩码显示：每个字素一个「•」。光标/选区/IME 区间都是真实内容的字节
+        // 偏移，与圆点串的字节偏移不成比例，落到排版前经 `to_display` 换算。
         let content: SharedString = if input.mask && !input.core.content.is_empty() {
-            "•".repeat(input.core.content.chars().count()).into()
+            input.core.masked_text().into()
         } else {
             input.core.content.clone()
         };
@@ -441,10 +465,12 @@ impl Element for TextFieldElement {
             strikethrough: None,
         };
         let runs = if let Some(marked) = marked_range.as_ref() {
+            let (marked_start, marked_end) =
+                (input.to_display(marked.start), input.to_display(marked.end));
             vec![
-                TextRun { len: marked.start, ..run.clone() },
+                TextRun { len: marked_start, ..run.clone() },
                 TextRun {
-                    len: marked.end - marked.start,
+                    len: marked_end - marked_start,
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
                         thickness: px(1.0),
@@ -452,7 +478,7 @@ impl Element for TextFieldElement {
                     }),
                     ..run.clone()
                 },
-                TextRun { len: display_text.len() - marked.end, ..run },
+                TextRun { len: display_text.len() - marked_end, ..run },
             ]
             .into_iter()
             .filter(|run| run.len > 0)
@@ -468,7 +494,11 @@ impl Element for TextFieldElement {
 
         // —— 横向滚动跟随：光标移出可视区时滚动，钳在内容宽度内 ——
         let vw = bounds.size.width;
-        let cursor_pos = line.x_for_index(cursor);
+        let cursor_pos = line.x_for_index(input.to_display(cursor));
+        let (sel_start, sel_end) = (
+            input.to_display(selected_range.start),
+            input.to_display(selected_range.end),
+        );
         let max_scroll = (line.width - vw + px(16.)).max(px(0.));
         let old_scroll = input.core.scroll_x;
         let mut scroll = old_scroll;
@@ -504,8 +534,8 @@ impl Element for TextFieldElement {
         } else {
             Some(fill(
                 gpui::Bounds::from_corners(
-                    point(x0 + line.x_for_index(selected_range.start), bounds.top()),
-                    point(x0 + line.x_for_index(selected_range.end), bounds.bottom()),
+                    point(x0 + line.x_for_index(sel_start), bounds.top()),
+                    point(x0 + line.x_for_index(sel_end), bounds.bottom()),
                 ),
                 rgba(0x7aa2f780),
             ))
@@ -756,5 +786,87 @@ impl RenderOnce for InputField {
                 .border_color(rgb(if focused { theme.accent } else { theme.border }));
         }
         el
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 定宽宿主：TextField 作根视图时 `flex_1` 算出 0 宽，点击落不到输入框上。
+    struct Host(Entity<TextField>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().w(px(400.)).child(self.0.clone())
+        }
+    }
+
+    /// 掩码框点击定位回归：圆点串每个「•」3 字节、ASCII 密码每字符 1 字节，
+    /// 曾把圆点串的排版偏移直接当真实内容偏移用——点在圆点串右侧时偏移越过
+    /// `content.len()`，`replace_in_range` 的越界保护静默拒绝一切编辑
+    ///（打字/退格/粘贴全部无效，表现为「密码改不了」）。
+    #[gpui::test]
+    fn masked_click_maps_to_content_offset(cx: &mut gpui::TestAppContext) {
+        cx.update(bind_keys);
+        let field = cx.new(|cx| TextField::new("", InputType::Password, cx));
+        let (_host, cx) = cx.add_window_view(|_w, _| Host(field.clone()));
+        let set_value = |cx: &mut gpui::VisualTestContext, v: &'static str| {
+            cx.update(|_w, app| field.update(app, |f, cx| f.set_value(v, cx)));
+            cx.run_until_parked();
+        };
+        // 点在第 n 个圆点之后（x = 圆点串前 n 个「•」的右缘）。
+        let click_after = |cx: &mut gpui::VisualTestContext, n: usize, total: usize| {
+            let pos = cx.update(|_w, app| {
+                let f = field.read(app);
+                let (b, l) = (f.core.last_bounds.unwrap(), f.core.last_layout.as_ref().unwrap());
+                point(
+                    b.left() + l.width * (n as f32 / total as f32),
+                    b.top() + b.size.height / 2.,
+                )
+            });
+            cx.simulate_mouse_move(pos, None, Default::default());
+            cx.simulate_mouse_down(pos, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(pos, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+        };
+        let value = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_w, app| field.read(app).value())
+        };
+
+        // 1) 点在圆点串末尾（点一下密码框接着输）：光标落真实内容末尾，追加生效。
+        set_value(cx, "abcd");
+        click_after(cx, 4, 4);
+        assert_eq!(
+            cx.update(|_w, app| field.read(app).core.selected_range.clone()),
+            4..4,
+            "点在圆点串末尾，光标应落在真实内容末尾"
+        );
+        cx.simulate_input("x");
+        assert_eq!(value(cx), "abcdx", "点在末尾后打字应追加");
+
+        // 2) 点在第 2 个圆点之后：插在真实内容第 2 个字符之后。
+        click_after(cx, 2, 5);
+        cx.simulate_input("y");
+        assert_eq!(value(cx), "abycdx", "点在第 2 个圆点后，应插在第 2 个字符之后");
+
+        // 3) 末尾退格生效。
+        click_after(cx, 6, 6);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(value(cx), "abycd", "末尾退格应删掉最后一个字符");
+
+        // 4) IME 候选框定位（bounds_for_range）：区间按真实偏移给出，
+        //    矩形须对准对应的圆点（第 2..4 字符 = 第 3、4 个圆点）。
+        let (l, r, bullet) = cx.update(|w, app| {
+            field.update(app, |f, cx| {
+                let b = f.core.last_bounds.unwrap();
+                let rect = f.bounds_for_range(2..4, b, w, cx).unwrap();
+                let bullet = f.core.last_layout.as_ref().unwrap().width / 5.;
+                (f32::from(rect.left() - b.left()), f32::from(rect.right() - b.left()), f32::from(bullet))
+            })
+        });
+        assert!(
+            (l - bullet * 2.).abs() < 0.01 && (r - bullet * 4.).abs() < 0.01,
+            "IME 区间矩形应对准对应圆点：l={l} r={r} 圆点宽={bullet}"
+        );
     }
 }

@@ -6,6 +6,9 @@ use std::ops::Range;
 use gpui::{px, Bounds, Pixels, ShapedLine, SharedString};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// 掩码圆点（U+2022，UTF-8 3 字节）：掩码显示串每个字素一个。
+pub(crate) const MASK_DOT: &str = "•";
+
 /// 数字过滤（InputType::Number 用）：仅保留 ASCII 数字。
 pub(crate) fn numeric_only(s: &str) -> String {
     s.chars().filter(|c| c.is_ascii_digit()).collect()
@@ -334,6 +337,36 @@ impl FieldCore {
     pub fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
     }
+
+    // —— 掩码显示偏移换算（TextField::Password 用）——
+    // 显示串每字素一个「•」（3 字节），与真实内容的字节偏移不成比例
+    //（ASCII 1 字节、CJK 3 字节）：光标/选区/IME 区间是真实字节偏移，
+    // 落到圆点串排版（x_for_index / TextRun 切分）前必须换算；反过来
+    // 鼠标定位得到的圆点串偏移也必须换回真实偏移才能当光标用。
+
+    /// 掩码显示串。
+    pub fn masked_text(&self) -> String {
+        MASK_DOT.repeat(self.content.graphemes(true).count())
+    }
+
+    /// 真实字节偏移 → 显示串字节偏移（其前字素数 × 「•」字节数）；
+    /// 偏移落在字素内或越界时顺延到其后最近的显示边界。
+    pub fn to_masked(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .take_while(|(i, _)| *i < offset)
+            .count()
+            * MASK_DOT.len()
+    }
+
+    /// 显示串字节偏移 → 真实字节偏移（所在字素起点；越界取内容末尾）。
+    pub fn from_masked(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .nth(offset / MASK_DOT.len())
+            .map(|(i, _)| i)
+            .unwrap_or(self.content.len())
+    }
 }
 
 #[cfg(test)]
@@ -368,6 +401,31 @@ mod tests {
         let zh = "服务器列表";
         let r = word_range_at(zh, 2);
         assert!(r.start <= 2 && 2 < r.end, "zh word range covers offset: {r:?}");
+    }
+
+    #[test]
+    fn mask_offsets_map_both_ways() {
+        let mut core = FieldCore::new(false);
+        // ASCII：显示串字节数是真实内容的 3 倍，偏移必须逐个换算。
+        core.set_value("abcd");
+        assert_eq!(core.masked_text(), "••••");
+        assert_eq!((0..=4).map(|i| core.to_masked(i)).collect::<Vec<_>>(), vec![0, 3, 6, 9, 12]);
+        assert_eq!(
+            [0, 3, 6, 9, 12].map(|o| core.from_masked(o)),
+            [0, 1, 2, 3, 4]
+        );
+        // CJK：两边都是 3 字节，换算后偏移不变。
+        core.set_value("密码");
+        assert_eq!(core.masked_text(), "••");
+        assert_eq!((core.to_masked(3), core.from_masked(3)), (3, 3));
+        // 多字符字素（组合符/emoji 序列）显示为一个圆点，光标落字素边界。
+        core.set_value("a👍b");
+        assert_eq!(core.masked_text(), "•••");
+        assert_eq!((core.to_masked(1), core.to_masked(5)), (3, 6));
+        assert_eq!((core.from_masked(3), core.from_masked(6)), (1, 5));
+        // 字素内/越界偏移不 panic：顺延到其后最近的显示边界 / 内容末尾。
+        assert_eq!((core.to_masked(3), core.to_masked(99)), (6, 9));
+        assert_eq!(core.from_masked(100), 6);
     }
 
     #[test]

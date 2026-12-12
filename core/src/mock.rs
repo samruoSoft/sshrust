@@ -274,6 +274,11 @@ fn exec_output(command: &str) -> String {
     if command.contains("@@ps1") {
         return procs_probe_output();
     }
+    // 安全面板探针（@@sec-*）：fail2ban 双 jail + 爆破/登录记录合成数据
+    //（须在通用 @@ 分支之前）。
+    if command.contains("@@sec-") {
+        return sec_probe_output();
+    }
     // 系统信息探针（分节标记 @@）：合成随时间变化的计数器，演示面板动起来。
     if command.contains("@@") {
         return probe_output();
@@ -429,6 +434,100 @@ fn procs_probe_output() -> String {
         snap(now),
         t2 = now + 1.5,
     )
+}
+
+/// 安全面板探针的合成输出：一台「配了 fail2ban 的公网 Ubuntu」的 plausible
+/// 安全快照（sshd jail 累计 262 万失败 / 3.1 万封禁量级、密码认证关闭、
+/// ufw inactive 但 nft 在管——概览卡可同时演示黄/绿/Info 三档提示；
+/// 明细含失败/成功两类事件，日桶给近 8 天供三窗口统计演示）。
+fn sec_probe_output() -> String {
+    let mut out = String::new();
+    out.push_str("@@sec-id\n0\n@@sec-lastb\n");
+    // 6 条失败登录（3 个来源 IP；sshd 爆破常态）。
+    for (i, ip) in ["193.32.162.20", "92.118.39.59", "193.32.162.20", "188.166.222.118", "92.118.39.59", "193.32.162.20"]
+        .iter()
+        .enumerate()
+    {
+        let m = 26 - i;
+        out.push_str(&format!(
+            "root     ssh:notty   {ip:<16} Tue Nov  4 08:{m:02} - 08:{m:02}  (00:00)\n"
+        ));
+    }
+    out.push_str("\nbtmp begins Mon Jun 23 08:00:12 2025\n");
+    out.push_str(concat!(
+        "@@sec-sshd\n",
+        "port 2222\npermitrootlogin prohibit-password\npasswordauthentication no\npubkeyauthentication yes\n",
+        "@@sec-keys\n",
+        "2\n2026-10-12 03:14:52.123456789 +0800\n",
+        "@@sec-f2b\n",
+        "INSTALLED\n",
+    ));
+    out.push_str(concat!(
+        "@@jail sshd\n",
+        "Status for the jail: sshd\n",
+        "|- Filter\n",
+        "|  |- Currently failed:\t3\n",
+        "|  |- Total failed:\t2625611\n",
+        "|  `- File list:\t/var/log/auth.log\n",
+        "`- Actions\n",
+        "   |- Currently banned:\t2\n",
+        "   |- Total banned:\t31467\n",
+        "   `- Banned IP list:\t193.32.162.20 92.118.39.59\n",
+        "@@jail nginx-cc\n",
+        "Status for the jail: nginx-cc\n",
+        "|- Filter\n",
+        "|  |- Currently failed:\t0\n",
+        "|  |- Total failed:\t92382\n",
+        "|  `- File list:\t/www/wwwlogs/main.log\n",
+        "`- Actions\n",
+        "   |- Currently banned:\t0\n",
+        "   |- Total banned:\t488\n",
+        "   `- Banned IP list:\t\n",
+    ));
+    out.push_str(concat!(
+        "@@sec-log\n",
+        "FILE /var/log/auth.log\n",
+        "9187\n",
+        "   2346 from 193.32.162.20\n",
+        "   2345 from 92.118.39.59\n",
+        "   1286 from 188.166.222.118\n",
+        "    423 from 193.187.110.160\n",
+        "    387 from 195.178.110.218\n",
+    ));
+    // 最新明细三源（独立 tail，客户端各自反转为新→旧）：失败×3 / 成功×1 / 全部×4。
+    out.push_str(concat!(
+        "@@sec-detail-fail\n",
+        "2026-11-04T08:21:01.100+08:00 mock sshd[11]: Failed password for invalid user admin from 193.32.162.20 port 40022 ssh2\n",
+        "2026-11-04T08:24:02.200+08:00 mock sshd[12]: Failed password for root from 92.118.39.59 port 51004 ssh2\n",
+        "2026-11-04T08:26:03.300+08:00 mock sshd[13]: Failed password for ubuntu from 188.166.222.118 port 42110 ssh2\n",
+        "@@sec-detail-ok\n",
+        "2026-11-04T08:30:50.617+08:00 mock sshd[14]: Accepted publickey for root from 192.0.2.10 port 50438 ssh2: ED25519 SHA256:mock\n",
+        "@@sec-detail-all\n",
+        "2026-11-04T08:21:01.100+08:00 mock sshd[11]: Failed password for invalid user admin from 193.32.162.20 port 40022 ssh2\n",
+        "2026-11-04T08:24:02.200+08:00 mock sshd[12]: Failed password for root from 92.118.39.59 port 51004 ssh2\n",
+        "2026-11-04T08:26:03.300+08:00 mock sshd[13]: Failed password for ubuntu from 188.166.222.118 port 42110 ssh2\n",
+        "2026-11-04T08:30:50.617+08:00 mock sshd[14]: Accepted publickey for root from 192.0.2.10 port 50438 ssh2: ED25519 SHA256:mock\n",
+        "@@sec-daily\n",
+        "TODAY 2026-11-04\n",
+        "F 2026-10-28 2881\n",
+        "F 2026-10-29 3193\n",
+        "F 2026-10-30 2379\n",
+        "F 2026-10-31 2154\n",
+        "F 2026-11-01 2048\n",
+        "F 2026-11-02 3173\n",
+        "F 2026-11-03 2622\n",
+        "F 2026-11-04 831\n",
+        "B 2026-11-03 231\n",
+        "B 2026-11-04 75\n",
+        "@@sec-pkg\napt-get\n",
+        "@@sec-f2bcfg\n600\n5\n127.0.0.1/8\n",
+        "@@sec-fw\n",
+        "UFW Status: inactive\n",
+        "FWD inactive\n",
+        "NFT 24\n",
+        "@@sec-end\n",
+    ));
+    out
 }
 
 /// 秒 → procps ELAPSED 形态 `[[dd-]hh:]mm:ss`（合成输出用）。

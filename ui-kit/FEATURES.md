@@ -30,12 +30,18 @@
 功能与属性：
 - 单行输入；placeholder（构造参数 + `set_placeholder` 运行时更新）；`InputType { Text, Password, Number }`（Number 输入过滤非数字）
 - 文本选择（拖拽选、全选 ⌘A、Shift 扩展）、光标渲染、水平 cursor-follow（光标移出视口自动滚）
+- **Password 掩码坐标换算**：每字素一个「•」（组合符/emoji 序列算一个）。光标/选区/IME
+  区间是真实内容的字节偏移，而圆点串每字 3 字节、两者不成比例——落到排版（x_for_index /
+  TextRun 切分 / 光标跟随）前经 `to_display`，鼠标定位得到的圆点串偏移经 `from_display`
+  换回。曾直接混用：点在圆点串右侧即越过 `content.len()`，`replace_in_range` 的越界保护
+  静默拒绝一切编辑（打字/退格/粘贴全无效，表现为「密码改不了」）
 - 事件：`TextFieldEvent { Change, PressEnter, Focus, Blur }`
 - 包装器 `InputField`：边框、尺寸模板（InputSize::Sm/Md）、首/尾图标（svg 或任意元素）、
   `mono` 等宽、聚焦高亮描边
 
 状态：✅ app 表单全部字段使用中（含 Password 显隐、Number 端口；Number 粘贴过滤、
-Focus/Blur 事件时机 2026-10-16 验证通过）。
+Focus/Blur 事件时机 2026-10-16 验证通过）；🔄 Password 掩码点击定位（回归测试
+`masked_click_maps_to_content_offset`：末尾追加/中段插入/退格/IME 区间矩形）。
 
 ## base — text_area（TextArea / TextAreaField）
 
@@ -53,7 +59,16 @@ IME 中文组合输入、base64 长串硬折行 2026-10-16 验证通过。
 ## base — button / form / modal / dropdown
 
 - button：`ButtonKind × ButtonSize` 组合、`icon_button`；hover/按下态。
-- form：`labeled_row` / `labeled_block` / `segmented`（分段选择器）。
+- form：`labeled_row` / `labeled_block` / `segmented`（分段选择器）及三个选择类基元——
+  语义各异，**按语义选用，不互相凑数**：
+  - `segmented` / `segmented_app`：胶囊分段，表达「表单值二选一/模式切换」；
+    `_app` 为 App 上下文版（供无 `Context<T>` 的面板关联函数用，视觉一致、on_pick 自带闭包）
+  - `tabs` / `tabs_app`：**下划线式标签页栏**（选中项强调色文字 + 2px 下划线、整行底部
+    分割线；选中/未选中同构保证基线齐平），表达「内容区域切换」（如面板内页签）
+  - `radio_group` / `radio_group_app`：**单选组**（12px 圆环指示 + 标签、组内互斥），
+    表达「状态筛选」
+  三者均成对：`Context<T>` 版回调拿 `&mut T`（`cx.listener`），`_app` 版拿
+  `(&mut Window, &mut App)`。
 - modal：`ModalHandle`（open/close）、overlay、Esc 关闭（`bind_keys`，key_context `ui_kit_modal`）、
   打开时聚焦（焦点句柄）；**卡片本体 on_mouse_down stop_propagation**（gpui 鼠标事件
   分发给帧内全部监听器，否则兄弟层遮罩会先于 click 配对完成关掉模态——"点按钮没反应"）。
@@ -64,7 +79,9 @@ IME 中文组合输入、base64 长串硬折行 2026-10-16 验证通过。
   菜单项带 `debug_selector("menu-item-{i}")` 供进程内测试定位。
 
 状态：✅ app 右键菜单（dropdown，含贴近视口底边/右缘翻转）、确认删除弹窗（modal）、
-按钮/表单布局使用中。
+按钮/表单布局使用中。🔄 `tabs_app`（安全面板登录风险「统计/明细」页签）、`radio_group_app`
+（安全面板明细筛选）使用中；`segmented_app` 宿主为 fail2ban 配置区，其 UI 暂以
+`F2B_CFG_UI` 隐藏——尚无可见用例。
 
 ## base — tooltip
 
@@ -115,8 +132,17 @@ footer 插槽与 Md 模板暂无宿主用例）。
   `virtual_x(...)` builder；调用方自管视口偏移
 - 多实例共存（全局 owner id 分配）；滚动条 hover 热区、拖拽；
   debug_selector（scroll-thumb-y/x）供进程内测试定位
+- `capture_wheel()`：**嵌套滚动捕获**（真实 Y 滚动专用；虚拟模式/X 轴忽略）。gpui 的滚轮
+  监听不消费事件，嵌套时外层会抢占内层。开启后在内容之上铺一层滚轮监听：本区未到边
+  → 手动滚句柄 + `stop_propagation`；到边 → 放行，外层接管（「鼠标在哪优先滚哪、到边链式」）
+  实现约束：覆盖层 absolute **必须显式 `top_0().left_0()`**（不给 inset 时 Taffy 把它放到
+  流内静态位=视口外，hitbox 不含光标、监听永不触发）；到边判定留 0.5px 容差
+  （`off > -max + 0.5` / `off < -0.5`，方向写反会吃掉到边滚轮、外层永远接管不了）。
+  **虚拟模式不要嵌套**：回调链与原生派发不合，卡内小列表改用真实模式 + 本开关。
 
-状态：✅ TextArea 双轴（含回归测试 `tests/text_area_scroll_test.rs`）；🔄 树内嵌真实模式（侧栏）。
+状态：✅ TextArea 双轴（含回归测试 `tests/text_area_scroll_test.rs`）；🔄 树内嵌真实模式（侧栏）；
+🔄 `capture_wheel`：安全面板登录明细列表（内层，定高视口）嵌套于面板滚动（外层），
+回归测试 `wheel_tests::nested_wheel_focuses_inner_then_chains`（合成滚轮事件断言两层偏移）。
 
 ---
 
